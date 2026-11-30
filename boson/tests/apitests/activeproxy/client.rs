@@ -25,6 +25,7 @@ use boson::{signature::KeyPair, Id};
 mod tests {
     use super::*;
 
+
     fn options(service_peerid: &Id, service: &str) -> Options {
         let user_key = KeyPair::random();
         let device_key = KeyPair::random();
@@ -42,20 +43,20 @@ mod tests {
     #[test]
     fn configured_service_host_is_used() {
         let service_peerid = Id::random();
-        let options = options(&service_peerid, "  host: 192.0.2.1\n  port: 9091\n");
+        let options = options(&service_peerid, "  host: 192.0.2.1\n  port: 9090\n");
 
         let client = Client::new(options).unwrap();
 
-        assert_eq!(client.service_endpoint().as_deref(), Some("192.0.2.1:9091"));
+        assert_eq!(client.service_endpoint().as_deref(), Some("192.0.2.1:9090"));
     }
 
     #[test]
     fn service_host_is_used_without_node_or_peer() {
         let service_peerid = Id::random();
-        let options = options(&service_peerid, "  host: 192.0.2.1\n  port: 9091\n");
+        let options = options(&service_peerid, "  host: 192.0.2.1\n  port: 9090\n");
 
         let client = Client::new(options).unwrap();
 
-        assert_eq!(client.service_endpoint().as_deref(), Some("192.0.2.1:9091"));
+        assert_eq!(client.service_endpoint().as_deref(), Some("192.0.2.1:9090"));
     }
 }

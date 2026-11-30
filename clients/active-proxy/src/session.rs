@@ -709,15 +709,15 @@ mod tests {
 
     #[test]
     fn unspecified_mapping_uses_service_address() {
-        let service = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(47, 101, 142, 224)), 9090);
+        let service = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 9090);
 
         assert_eq!(
             public_endpoint("0.0.0.0:10000", service),
-            "47.101.142.224:10000"
+            "192.0.2.1:10000"
         );
         assert_eq!(
-            with_upstream_scheme("47.101.142.224:10000", "http://127.0.0.1:8888"),
-            "http://47.101.142.224:10000"
+            with_upstream_scheme("192.0.2.1:10000", "http://127.0.0.1:8888"),
+            "http://192.0.2.1:10000"
         );
     }
 }

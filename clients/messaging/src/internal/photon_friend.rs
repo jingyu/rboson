@@ -57,7 +57,7 @@ pub(crate) struct PhotonFriend {
 }
 
 impl PhotonFriend {
-    pub(crate) fn new(
+    pub(crate) fn new1(
         id: Id,
         session_key: Vec<u8>,
         name: Option<String>,
@@ -87,18 +87,13 @@ impl PhotonFriend {
         }
     }
 
-    /// Creates a friend with only a session key and optional remark.
-    pub(crate) fn with_remark(
+    pub(crate) fn create(
         id: Id,
         session_key: Vec<u8>,
         remark: Option<String>,
     ) -> Self {
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as i64)
-            .unwrap_or(0);
-
-        Self::new(
+        let created_at = boson_api::as_ms!(SystemTime::now()) as i64;
+        Self::new1(
             id,
             session_key,
             None,

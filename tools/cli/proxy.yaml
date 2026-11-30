@@ -3,8 +3,7 @@
 # The host and port are optional. If omitted, the client will perform a DHT lookup to resolve
 # the peer’s network address. If provided, these values will be used directly as the peer’s address.
 service:
-  peerId: 7BcZ49fhqaxpNA9BwABy4gpZqWrfMX8Xytze426tvxrN
-  host: 47.101.142.224
+  peerId: 4cpJU15aDocMHErYQNCH5uTAQLJ1gvtN786R3SyHwV9C
   port: 9090
 
 # Client credentials.

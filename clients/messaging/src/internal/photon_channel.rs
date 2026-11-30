@@ -21,7 +21,6 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::SystemTime,
 };
 
 use serde::{Serialize, Deserialize};
@@ -33,7 +32,7 @@ use boson_api::{
     errors::StateError,
 };
 use crate::{
-    channel::{Permission, Role},
+    channel::Permission,
     contact::ContactType,
     internal::OpaqueContact,
     ChannelMember,
@@ -171,23 +170,6 @@ impl PhotonChannel {
 
         self.members = members_map;
         Ok(())
-    }
-
-    pub(crate) fn upsert_member(&mut self, id: Id, role: Role, joined: SystemTime) {
-        let joined = boson_api::as_ms!(joined) as u64;
-        self.members.insert(id, PhotonChannelMember::new(id, role, joined));
-    }
-
-    pub(crate) fn update_member_roles(&mut self, ids: &[Id], role: Role) -> Vec<ChannelMember> {
-        let mut changed = Vec::new();
-        for id in ids {
-            if let Some(member) = self.members.get_mut(id) {
-                let joined = boson_api::as_ms!(member.joined()) as u64;
-                *member = PhotonChannelMember::new(*id, role, joined);
-                changed.push(Box::new(member.clone()) as ChannelMember);
-            }
-        }
-        changed
     }
 
     pub(crate) fn remove_members(&mut self, ids: &[Id]) -> Vec<ChannelMember> {
@@ -463,7 +445,7 @@ impl PhotonChannelEditor {
         self.0.announce = announce;
         self
     }
-
+/*
     pub(crate) fn set_remark(mut self, remark: Option<String>) -> Self {
         self.0.contact.set_remark(remark);
         self
@@ -483,7 +465,7 @@ impl PhotonChannelEditor {
         self.0.contact.set_blocked(blocked);
         self
     }
-
+*/
     pub(crate) fn set_session_key(mut self, session_key: Vec<u8>) -> Self {
         self.0.contact.set_session_key(Some(session_key));
         self

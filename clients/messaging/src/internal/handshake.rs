@@ -18,19 +18,18 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use serde::{Deserialize, Serialize};
-
 use boson_api::{
     utils,
     Id,
     errors::{Result},
 };
+use serde::{Deserialize, Serialize};
 use crate::errors::EncodingError;
 
 /// Friend-request handshake payload.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "y", content = "b")]
-pub(crate) enum HandshakeType {
+pub(crate) enum Body {
     #[serde(rename = "fr")]
     FriendRequest(Option<String>),
     #[serde(rename = "fra")]
@@ -40,20 +39,21 @@ pub(crate) enum HandshakeType {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Handshake {
     #[serde(rename = "t")]
-    pub(crate) timestamp: i64,
+    timestamp: i64,
 
     #[serde(flatten)]
-    pub(crate) body: HandshakeType,
+    body: Body,
 
+    #[allow(unused)]
     #[serde(skip)]
-    pub(crate) from: Option<Id>,
+    from: Option<Id>,
 }
 
 impl Handshake {
     pub(crate) fn friend_request(hello: Option<String>, timestamp: i64) -> Self {
         Self {
             timestamp: timestamp,
-            body: HandshakeType::FriendRequest(hello),
+            body: Body::FriendRequest(hello),
             from: None,
         }
     }
@@ -61,11 +61,24 @@ impl Handshake {
     pub(crate) fn friend_request_accept(session_key: Vec<u8>, timestamp: i64) -> Self {
         Self {
             timestamp,
-            body: HandshakeType::FriendRequestAccept(session_key),
+            body: Body::FriendRequestAccept(session_key),
             from: None,
         }
     }
 
+    pub(crate) fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+
+    pub(crate) fn body(&self) -> &Body {
+        &self.body
+    }
+
+    pub(crate) fn from(&self) -> Option<&Id> {
+        self.from.as_ref()
+    }
+
+    #[allow(unused)]
     pub(crate) fn set_from(&mut self, from: Id) {
         self.from = Some(from);
     }
@@ -74,7 +87,7 @@ impl Handshake {
         serde_cbor::to_vec(self).expect("Serializing handshake failed")
     }
 
-    pub(crate) fn deserialize(payload: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(payload: &[u8]) -> Result<Self> {
         serde_cbor::from_slice(payload).map_err(|e|
             EncodingError::new(&format!("Deserialize handshake error: {e}")).into()
         )

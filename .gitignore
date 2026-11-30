@@ -14,3 +14,6 @@
 
 Java
 *.ai
+
+# Local API test deployment configuration (never commit)
+boson/tests/apitests/.env.test

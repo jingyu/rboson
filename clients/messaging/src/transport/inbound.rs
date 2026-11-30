@@ -38,17 +38,26 @@ use boson_api::{
 };
 
 use crate::{
-    ChannelHandler, ChannelMember, ChannelMemberHandler, ConnectionListener, FriendRequestHandler, Message, MessageHandler, MessageOriginated, channel::{Channel, Permission, Role}, contact::{Contact, ContactHandler, ContactType}, errors::{
+    ChannelHandler,
+    ChannelMember,
+    ChannelMemberHandler,
+    ConnectionListener,
+    FriendRequestHandler,
+    Message,
+    MessageHandler,
+    MessageOriginated,
+    channel::{Permission, Role},
+    contact::{Contact, ContactHandler, ContactType},
+    errors::{
         AuthenticationError,
         EncodingError,
-    }, message::MessageType
+    },
+    MessageType
 };
 use crate::internal::{
     ContactMutation,
     ContactSync,
-    Handshake,
     PhotonFriendRequest,
-    HandshakeType,
     PhotonContent,
     MutationData,
     OpaqueContact,
@@ -57,10 +66,12 @@ use crate::internal::{
     PhotonContact,
     PhotonMessage,
     PhotonConversation,
+    PhotonFriend,
     SessionContext,
     SyncType,
     Topic,
-    notification::{Body, Notification}
+    handshake::{self, Handshake},
+    notification::{self, Notification},
 };
 use crate::rpc::request::RPCRequest;
 use crate::rpc::response;
@@ -277,7 +288,7 @@ impl RpcServer {
     async fn process_outbox_message(&self, message: PhotonMessage, from: &Id) -> Result<()> {
         match message.message_type() {
             MessageType::Handshake => {
-                self.process_outgoing_handshake(message, &from).await?;
+                self.process_outgoing_handshake(message, &from).await;
                 Ok(())
             }
             MessageType::Content => {
@@ -351,7 +362,7 @@ impl RpcServer {
         let channel = match self.get_channel(from) {
             Some(c) => c,
             None => {
-                let Body::ChannelJoin(info) = notification.body() else {
+                let notification::Body::ChannelJoin(info) = notification.body() else {
                     warn!("Received a notification for unknown channel {from}, ignoring it");
                     return Ok(());
                 };
@@ -375,11 +386,11 @@ impl RpcServer {
 
     async fn process_peer_notification(&self, notif: Notification) -> Result<()> {
         match notif.body() {
-            Body::SessionNew(v) => {
+            notification::Body::SessionNew(v) => {
                 self.session_listener.on_new_session(v);
                 Ok(())
             },
-            Body::ContactSync(v) => {
+            notification::Body::ContactSync(v) => {
                 self.apply_contact_sync(v).await?;
                 if self.connected.get() && !self.stopping.get() && !self.ready.replace(true) {
                     info!("Messaging session is ready");
@@ -387,7 +398,7 @@ impl RpcServer {
                 }
                 Ok(())
             },
-            Body::ChannelCreate(ci) => {
+            notification::Body::ChannelCreate(ci) => {
                 if ci.session_key().is_none() {
                     return Err(StateError::new(
                         &format!("Received a channel create notification but missing session key from {}, ignoring it",
@@ -447,7 +458,7 @@ impl RpcServer {
     ) -> Result<()> {
         let channel_id = *channel.id();
         match notification.body() {
-            Body::ChannelDeletion => {
+            notification::Body::ChannelDeletion => {
                 trace!("Channel {} deleted", channel_id);
 
                 let _ = self.repository
@@ -464,7 +475,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_channel_deleted(&channel.into());
             }
-            Body::ChannelJoin(info) => {
+            notification::Body::ChannelJoin(info) => {
                 trace!("Channel {} joined", channel_id);
                 if self.get_channel(&channel_id).is_none() {
                     // Save the channel to the local database immediately to provide a responsive UI.
@@ -490,7 +501,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_joined_channel(&channel.into());
             }
-            Body::ChannelLeave => {
+            notification::Body::ChannelLeave => {
                 trace!("Channel {} left", channel_id);
 
                 let _ = self.repository
@@ -500,7 +511,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_left_channel(&channel.into());
             }
-            Body::ChannelOwnershipTransfer(new_owner_id) => {
+            notification::Body::ChannelOwnershipTransfer(new_owner_id) => {
                 trace!("Channel {} ownership transfer to {}", channel_id, new_owner_id);
 
                 let _ = channel.try_load_members();
@@ -542,7 +553,7 @@ impl RpcServer {
                         &new_owner_id
                     );
             }
-            Body::ChannelSessionKeyRotate(encrypted_key) => {
+            notification::Body::ChannelSessionKeyRotate(encrypted_key) => {
                 trace!("Channel {} session key rotated", channel_id);
 
                 let Some(context) = self.session_context_for(&channel_id) else {
@@ -584,7 +595,7 @@ impl RpcServer {
                     .on_channel_session_key_rotated(&updated.into());
             }
 
-            Body::ChannelInfoUpdate(changes) => {
+            notification::Body::ChannelInfoUpdate(changes) => {
                 trace!("Channel {} info updated: {}", channel_id, changes);
 
                 let updated = channel
@@ -600,7 +611,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_channel_updated(&updated.into());
             }
-            Body::ChannelMembersRoleUpdate(update) => {
+            notification::Body::ChannelMembersRoleUpdate(update) => {
                 trace!("Channel {} members role updated: {} - {:?}",
                     channel_id,
                     update.role(),
@@ -627,7 +638,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_channel_members_role_changed(&channel.into(), &members);
             }
-            Body::ChannelMembersBan(ids) => {
+            notification::Body::ChannelMembersBan(ids) => {
                 trace!("Channel {} members banned: {:?}", channel_id, ids);
 
                 self.repository
@@ -650,7 +661,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_channel_members_banned(&channel.into(), &members);
             }
-            Body::ChannelMembersUnban(ids) => {
+            notification::Body::ChannelMembersUnban(ids) => {
                 trace!("Channel {} members unbanned: {:?}", channel_id, ids);
 
                 self.repository
@@ -674,7 +685,7 @@ impl RpcServer {
                     .on_channel_members_unbanned(&channel.into(), &members);
                 return Ok(());
             }
-            Body::ChannelMembersRemove(ids) => {
+            notification::Body::ChannelMembersRemove(ids) => {
                 let mut channel = match self.get_channel(&channel_id) {
                     Some(channel) => channel,
                     None => {
@@ -687,7 +698,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_channel_members_removed(&channel.into(), &removed);
             }
-            Body::ChannelMemberJoin(member) => {
+            notification::Body::ChannelMemberJoin(member) => {
                 trace!("Channel {} members joined: {:?}", channel_id, member);
                 self.repository.borrow_mut()
                     .put_channel_members(channel.id(), slice::from_ref(member))
@@ -698,7 +709,7 @@ impl RpcServer {
                 self.channel_listener
                     .on_channel_member_joined(&channel.into(), &(Box::new(member.clone()) as ChannelMember));
             }
-            Body::ChannelMemberLeave(id) => {
+            notification::Body::ChannelMemberLeave(id) => {
                 trace!("Channel {} member left: {:?}", channel_id, id);
 
                 let result = self.repository.borrow_mut()
@@ -1093,93 +1104,116 @@ impl RpcServer {
     }
 
     async fn process_incoming_handshake(&self, message: &PhotonMessage, from: &Id) {
-        let Ok(hs) = Handshake::deserialize(&message.payload_bytes) else {
-            warn!("Deserialization of handshake failed from {from}, ignoring message");
+        let Ok(mut hs) = Handshake::parse(&message.payload_bytes) else {
+            warn!("Parsing handshake message failed, ignored.");
             return;
         };
+        hs.set_from(*from);
 
-        match hs.body {
-            HandshakeType::FriendRequest(hello) => {
+        match hs.body() {
+            handshake::Body::FriendRequest(hello) => {
                 trace!("Received a friend request from {from}");
-
-                if hs.timestamp < 0 {
-                    warn!("Received friend request with negative timestamp from {from}, ignoring it");
-                    return;
-                }
 
                 if let Some(contact) = self.get_contact(from).await {
                     if contact.is_blocked() {
-                        warn!("Received friend request from blocked contact {from}, ignoring it");
+                        warn!("Received friend request from blocked user {from}, ignored");
                         return;
                     }
-
                     if contact.contact_type() == ContactType::Friend {
-                        debug!("Received friend request from existing friend {from}, ignoring it");
+                        debug!("Received friend request from existing friend {from}, ignored");
                         return;
                     }
-
                     if contact.contact_type() == ContactType::Channel {
-                        debug!("INTERNAL ERROR!!! Received friend request from existing channel {from}, ignoring it");
+                        debug!("INTERNAL ERROR!!! Received friend request from channel {from}, ignored");
                         return;
                     }
                 }
 
+                // replace existing friend request with the new one
                 let fr = PhotonFriendRequest::received(
                     *from,
                     *from,
                     hello.clone(),
-                    hs.timestamp,
+                    hs.timestamp(),
                     boson_api::as_ms!(SystemTime::now()) as i64,
                 );
                 let _ = self.put_friend_request(&fr)
                     .map_err(|error| warn!("Cache friend request failed: {error}"));
+
+                self.repository
+                    .borrow_mut()
+                    .put_friend_request(&fr)
+                    .map_err(|error| warn!("Failed to put friend request: {error}"));
 
                 self.friend_request_listener.on_friend_request(
                     &fr.user_id(),
                     hello.as_deref()
                 );
             }
-            HandshakeType::FriendRequestAccept(session_key) => {
+            handshake::Body::FriendRequestAccept(session_key) => {
                 trace!("Received friend request acceptance from {from}");
-                let Some(mut fr) = self.friend_request(from) else {
-                    warn!("No matched pending friend request found from {from}, ignoring it");
+
+                let fr = self.repository
+                    .borrow_mut()
+                    .load_friend_request(from)
+                    .map_err(|error| warn!("Failed to load friend request: {error}"))
+                    .unwrap_or_default();
+
+                let Some(mut fr) = fr else {
+                    warn!("No matched pending friend request found from {from}, ignored");
                     return;
                 };
-                let accepted_at = PhotonFriendRequest::not_in_the_future(
-                    hs.timestamp,
+                let accept_tm = PhotonFriendRequest::not_in_the_future(
+                    hs.timestamp(),
                     boson_api::as_ms!(SystemTime::now()) as i64,
                 );
-                if fr.is_expired_at(SystemTime::now()) {
-                    warn!("Received a friend request acceptance from {from} against an expired request, ignoring it");
+                if fr.is_expired_ms(accept_tm) {
+                    warn!("Received a friend request acceptance from {from} against an expired request, ignored");
                     return;
                 }
                 if session_key.len() != signature::PrivateKey::BYTES {
-                    warn!("Received a friend request acceptance with invalid session key length from {from}, ignoring it");
+                    warn!("Received a friend request acceptance with invalid key length from {from}, ignored");
                     return;
                 }
 
                 if let Some(contact) = self.get_contact(from).await {
                     if contact.contact_type() == ContactType::Channel {
-                        warn!("INTERNAL ERROR!!! Received a friend request acceptance from a channel {from}, ignoring it");
+                        warn!("INTERNAL ERROR!!! Received a friend request acceptance from a channel {from}, ignored");
                         return;
                     }
                     if contact.is_blocked() {
-                        warn!("Received a friend request acceptance from a blocked user {from}, ignoring it");
+                        warn!("Received a friend request acceptance from a blocked user {from}, ignored");
                         return;
                     }
 
-                    fr.accept(accepted_at);
-                    trace!("Update friend request status for {from} to accepted");
+                    fr.accept(accept_tm);
+                    trace!("Update friend request status to accepted: {fr:?}");
 
                     if contact.contact_type() == ContactType::Friend {
                         // Another device of this user got here first and the new friend has already
 						// been synced to this one; only the request record is left to update.
                         trace!("{from} is already a friend, only updating the request record");
 
-                        let _ = self.put_friend_request(&fr);
+                        let _ = self.repository
+                            .borrow_mut()
+                            .put_friend_request(&fr);
+
                         return;
                     }
                 };
+
+                let result = self.repository
+                    .borrow_mut()
+                    .put_friend_request(&fr);
+
+                if let Err(e) = result {
+                    warn!("Failed to update friend request status: {e}");
+                };
+
+                let encrypted_sk = self.self_context
+                    .borrow_mut()
+                    .encrypt_into(&session_key)
+                    .unwrap();
 
                 // All user devices receive the 'accept' notification.
                 // Since we are lacking a leader-election mechanism between devices, all devices attempt
@@ -1187,15 +1221,7 @@ impl RpcServer {
                 // The contact synchronization service handles concurrency by ensuring only
                 // the first received update is applied and synchronized to all devices.
 
-                trace!("Trying to add the contact {}...", from);
-                let encrypted_key = match self.self_context.borrow_mut().encrypt_into(&session_key) {
-                    Ok(key) => key,
-                    Err(error) => {
-                        warn!("Failed to encrypt friend session key for {from}: {error}");
-                        return;
-                    }
-                };
-                let result = self.add_friend_internal(*from, encrypted_key, None).await;
+                let result = self.add_friend_internal(*from, encrypted_sk, None).await;
                 match result {
                     Ok(_) => {
                         trace!("Synced new friend {from} cross devices");
@@ -1211,60 +1237,84 @@ impl RpcServer {
                     }
                     Err(error) => warn!("Failed to sync new friend {} cross devices: {error}", from),
                 }
-                fr.accept(accepted_at);
+                fr.accept(accept_tm);
                 let _ = self.put_friend_request(&fr);
                 self.friend_request_listener.on_friend_request_accepted(from);
             }
         }
     }
 
-    async fn process_outgoing_handshake(&self, message: PhotonMessage, from: &Id) -> Result<()> {
+    async fn process_outgoing_handshake(&self, message: PhotonMessage, from: &Id) {
         if message.is_originated(self.device_id()) {
-            trace!("The handshake {} to {} is redundant (or originated from self), ignoring it.",
-                MessageHandler::id(&message), from);
-            return Ok(());
+            trace!(
+                "The handshake message {} to {} is originated from self, ignored.",
+                MessageHandler::id(&message),
+                message.recipient()
+            );
+            return;
         }
 
-        let handshake = Handshake::deserialize(&message.payload_bytes)?;
-        match handshake.body {
-            HandshakeType::FriendRequest(hello) => {
-                trace!("Friend request sent to {}", message.recipient());
-                let request = PhotonFriendRequest::received(
+        let Ok(hs) = Handshake::parse(&message.payload_bytes) else {
+            warn!("Parsing handshake failed {}, ignored", from);
+            return;
+        };
+        match hs.body() {
+            handshake::Body::FriendRequest(hello) => {
+                trace!(
+                    "Friend request sent to {} from device: {}",
+                    message.recipient(),
+                    from
+                );
+                let fr = PhotonFriendRequest::received(
                     *message.recipient(),
                     *self.user_identity.id(),
-                    hello,
-                    handshake.timestamp,
+                    hello.clone(),
+                    hs.timestamp(),
                     boson_api::as_ms!(SystemTime::now()) as i64
                 );
-                let _ = self.put_friend_request(&request);
-                return Ok(());
+                _ = self.repository
+                    .borrow_mut()
+                    .put_friend_request(&fr)
+                    .map_err(|e| warn!("Failed to put friend request to database: {e}"));
             }
-            HandshakeType::FriendRequestAccept(_session_key) => {
-                trace!("Acecept friend request from {}", message.recipient());
+            handshake::Body::FriendRequestAccept(_) => {
+                trace!(
+                    "Aceceptance for friend request from {} from device: {}",
+                    message.recipient(),
+                    from
+                );
 
-                let from = message.recipient();
-                let Some(mut fr) = self.friend_request(&message.recipient()) else {
-                    warn!("No matched pending friend request found for {from}, ignoring it");
-                    return Ok(());
+                let fr = self.repository
+                        .borrow_mut()
+                        .load_friend_request(&message.recipient())
+                        .map_err(|e| warn!("Failed to load friend request from database: {e}"))
+                        .unwrap_or_default();
+
+                let Some(mut fr) = fr else {
+                    warn!("No matched pending friend request found for {from}, ignored");
+                    return;
                 };
                 if fr.is_outgoing() {
-                    warn!("Received friend request acceptance from {from} for an outgoing request, ignoring it");
-                    return Ok(());
+                    warn!("Friend request from {from} is an outgoing request, ignored");
+                    return;
                 }
                 if fr.is_accepted() {
-                    warn!("Received friend request acceptance from {from} for an already accepted request, ignoring it");
-                    return Ok(());
+                    warn!("Friend request from {from} is already accepted, ignored");
+                    return;
                 }
 
-                let accepted_at = PhotonFriendRequest::not_in_the_future(
-                    handshake.timestamp,
+                let accept_tm = PhotonFriendRequest::not_in_the_future(
+                    hs.timestamp(),
                     boson_api::as_ms!(SystemTime::now()) as i64
                 );
-                fr.accept(accepted_at);
-                let _ = self.put_friend_request(&fr);
+                fr.accept(accept_tm);
+
+                _ = self.repository
+                    .borrow_mut()
+                    .put_friend_request(&fr)
+                    .map_err(|e| warn!("Failed to put friend request to database: {e}"));
             }
         }
-        Ok(())
     }
 
     async fn conversation_or_create(&self, id: &Id) -> Result<PhotonConversation> {

@@ -18,7 +18,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use std::{fs, fmt, path::Path};
+use std::{
+    fs, fmt,
+    path::Path,
+    time::SystemTime,
+};
 use diesel::{
     connection::SimpleConnection,
     sql_query,
@@ -68,7 +72,7 @@ fn db_err(error: impl fmt::Display) -> Error {
 }
 
 fn now_ms() -> i64 {
-    boson_api::now_ms() as i64
+    boson_api::as_ms!(SystemTime::now()) as i64
 }
 
 #[derive(QueryableByName)]

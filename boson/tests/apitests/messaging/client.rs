@@ -2,6 +2,7 @@ use std::time::{Duration, SystemTime};
 use serial_test::serial;
 use tokio::{sync::mpsc, time};
 use boson::{signature::KeyPair, Id};
+use crate::testenv;
 use boson::messaging::{
     Client,
     channel::Channel,
@@ -21,6 +22,11 @@ use boson::messaging::{
 
 const BOB_YAML: &str = "tests/apitests/messaging/bob.yaml";
 const ALICE_YAML: &str = "tests/apitests/messaging/alice.yaml";
+
+fn load_options(path: impl AsRef<std::path::Path>) -> Options {
+    testenv::init();
+    Options::load(path).unwrap()
+}
 
 // ---------------------------------------------------------------------------
 // Fixtures and client helpers
@@ -97,7 +103,7 @@ fn options_builder_from(options: &Options) -> OptionsBuilder {
 fn create_client_with_message_capture(
     config: &str,
 ) -> (Client, mpsc::UnboundedReceiver<CapturedMessage>) {
-    let options = Options::load(config).unwrap();
+    let options = load_options(config);
     let (received, receiver) = mpsc::unbounded_channel();
     let mut builder = options_builder_from(&options);
     builder.with_message_listener(MessageCapture { received });
@@ -106,8 +112,8 @@ fn create_client_with_message_capture(
 
 fn create_clients(first_cfg: &str, second_cfg: &str) -> (Client, Client) {
     (
-        Client::new(Options::load(first_cfg).unwrap()),
-        Client::new(Options::load(second_cfg).unwrap()),
+        Client::new(load_options(first_cfg)),
+        Client::new(load_options(second_cfg)),
     )
 }
 
@@ -119,7 +125,7 @@ fn create_clients_with_recipient_message_capture(
     Client,
     mpsc::UnboundedReceiver<CapturedMessage>,
 ) {
-    let first = Client::new(Options::load(first_cfg).unwrap());
+    let first = Client::new(load_options(first_cfg));
     let (second, receiver) = create_client_with_message_capture(second_cfg);
     (first, second, receiver)
 }
@@ -133,7 +139,7 @@ fn create_clients_with_sender_message_capture(
     mpsc::UnboundedReceiver<CapturedMessage>,
 ) {
     let (first, receiver) = create_client_with_message_capture(first_cfg);
-    let second = Client::new(Options::load(second_cfg).unwrap());
+    let second = Client::new(load_options(second_cfg));
     (first, second, receiver)
 }
 
@@ -141,7 +147,7 @@ fn create_client_with_channel_listener(
     config: &str,
     listener: impl ChannelListener + 'static,
 ) -> Client {
-    let options = Options::load(config).unwrap();
+    let options = load_options(config);
     let mut builder = options_builder_from(&options);
     builder.with_channel_listener(listener);
     Client::new(builder.build().unwrap())
@@ -376,7 +382,7 @@ mod accessors {
     #[test]
     #[serial]
     fn test_client_accessories() {
-        let options     = Options::load(ALICE_YAML).unwrap();
+        let options     = load_options(ALICE_YAML);
         let user_id     = options.user_id().clone();
         let device_id   = options.device_id().clone();
         let peer_id     = options.peer_id().clone();
@@ -420,7 +426,7 @@ mod lifecycle {
     #[tokio::test]
     #[serial]
     async fn test_start_and_stop() {
-        let client = Client::new(Options::load(BOB_YAML).unwrap());
+        let client = Client::new(load_options(BOB_YAML));
 
         // Stopping a client that was never started is a no-op.
         assert!(client.stop().await.is_ok());
@@ -483,7 +489,7 @@ mod lifecycle {
     #[tokio::test]
     #[serial]
     async fn test_operations_require_connection() {
-        let client = Client::new(Options::load(BOB_YAML).unwrap());
+        let client = Client::new(load_options(BOB_YAML));
         let user_id = Id::from(KeyPair::random().public_key());
         let channel_id = Id::random();
         let ticket = InviteTicket::new(
@@ -564,7 +570,7 @@ mod lifecycle {
     #[tokio::test]
     #[serial]
     async fn test_argument_validation() {
-        let client = Client::new(Options::load(BOB_YAML).unwrap());
+        let client = Client::new(load_options(BOB_YAML));
 
         let error = client
             .friend_request(*client.user_id(), Some("hello")).await
@@ -623,7 +629,7 @@ mod friend_requests {
     #[tokio::test]
     #[serial]
     async fn test_friend_request() {
-        let client = Client::new(Options::load(BOB_YAML).unwrap());
+        let client = Client::new(load_options(BOB_YAML));
         assert!(client.start().await.is_ok());
         wait_until_ready(&client).await;
         assert!(client.clear_friend_requests().await.is_ok());
@@ -1055,7 +1061,7 @@ mod messages {
     #[tokio::test]
     #[serial]
     async fn test_unimplemented_operations() {
-        let client = Client::new(Options::load(BOB_YAML).unwrap());
+        let client = Client::new(load_options(BOB_YAML));
         assert!(client.start().await.is_ok());
         wait_until_ready(&client).await;
 
@@ -1132,7 +1138,7 @@ mod sessions {
     #[tokio::test]
     #[serial]
     async fn test_sessions() {
-        let client = Client::new(Options::load(BOB_YAML).unwrap());
+        let client = Client::new(load_options(BOB_YAML));
         assert!(client.start().await.is_ok());
         wait_until_ready(&client).await;
 
@@ -1189,7 +1195,7 @@ mod channels {
     #[tokio::test]
     #[serial]
     async fn test_channel_creation_metadata_and_tickets() {
-        let bob = Client::new(Options::load(BOB_YAML).unwrap());
+        let bob = Client::new(load_options(BOB_YAML));
         assert!(bob.start().await.is_ok());
         wait_until_ready(&bob).await;
         reset_client(&bob).await;
@@ -1525,7 +1531,7 @@ mod channels {
             BOB_YAML,
             ChannelRotationCapture { rotated },
         );
-        let alice = Client::new(Options::load(ALICE_YAML).unwrap());
+        let alice = Client::new(load_options(ALICE_YAML));
 
         start_clients(&bob, &alice).await;
         reset_clients(&bob, &alice).await;

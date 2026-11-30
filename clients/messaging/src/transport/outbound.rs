@@ -61,7 +61,6 @@ use crate::internal::{
     ContentFormat,
     ChannelInfoUpdate,
     PhotonFriendRequest,
-    Handshake,
     NewChannelInfo,
     PhotonChannel,
     PhotonContact,
@@ -70,6 +69,7 @@ use crate::internal::{
     PhotonConversation,
     PhotonFriend,
     SessionContext,
+    handshake::Handshake,
 };
 use crate::rpc::{
     response,
@@ -376,7 +376,7 @@ impl RpcServer {
             }
         }
 
-        let friend = PhotonFriend::with_remark(id, session_key, remark);
+        let friend = PhotonFriend::create(id, session_key, remark);
         let mutation = ContactMutation::add(revision, friend.to_opaque(self.self_context.clone())?);
         self.add_friend_internal_with_mutation(friend, mutation).await
     }
@@ -492,17 +492,15 @@ impl RpcServer {
         self.contact_listener.on_contacts_cleared();
     }
 
-    pub(crate) async fn create_channel(&self, nci: NewChannelInfo) -> Result<PhotonChannel> {
-        let session_key = signature::KeyPair::random();
-        let session_id  = Id::from(session_key.public_key());
+    pub(crate) async fn create_channel(&self, mut nci: NewChannelInfo) -> Result<PhotonChannel> {
+        let session_sk = nci.session_key().to_vec();
         let encrypted_sk  = self.self_context.borrow_mut().encrypt_into(
-                session_key.private_key().as_bytes()
+                nci.session_key()
             ).map_err(|e|
                 EncodingError::new(format!("Failed to encrypt session key: {}", e))
             )?;
-
-        let revised = nci.revised(session_id, encrypted_sk);
-        let request = RPCRequest::create_channel(0, revised);
+        nci.updated_encrypted_key(encrypted_sk);
+        let request = RPCRequest::create_channel(0, nci);
         let result = self.send_rpccall(self.peer_id(), request).await?;
         let response::Value::ChannelCreate(ci) = result else {
             return Err(EncodingError::new("Rpc result is not channel info").into());
@@ -512,7 +510,7 @@ impl RpcServer {
         let mut channel = PhotonChannel::from(&ci, ci.session_key().map(|key| key.to_vec()));
 
         // Register the session so the new channel can send/receive right away.
-        let session_identity = CryptoIdentity::from(session_key);
+        let session_identity = CryptoIdentity::try_from(session_sk.as_slice()).unwrap();
         self.session_contexts.lock().unwrap().insert(
             *channel.id(),
             self.session_context(*channel.id(), session_identity, true),

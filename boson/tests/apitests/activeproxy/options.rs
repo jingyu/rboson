@@ -63,7 +63,7 @@ fn yaml(
             "service:\n",
             "  peerId: {service_peerid}\n",
             "  host: \"{service_host}\"\n",
-            "  port: 9091\n",
+            "  port: 9090\n",
             "client:\n",
             "  userId: {userid}\n",
             "  userPrivateKey: \"{user_private_key}\"\n",
@@ -94,7 +94,7 @@ fn assert_loaded_options(
 ) {
     assert_eq!(options.service_peerid(), service_peerid);
     assert_eq!(options.service_host(), service_host);
-    assert_eq!(options.service_port(), 9091);
+    assert_eq!(options.service_port(), 9090);
     assert_eq!(options.user_id(), &Id::from(user_key.public_key()));
     assert_eq!(options.device_private_key(), device_key.private_key());
     assert_eq!(options.upstream_host(), upstream_host);

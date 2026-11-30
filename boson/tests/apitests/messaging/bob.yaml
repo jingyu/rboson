@@ -1,6 +1,6 @@
 service:
-  peerId: 5MjQxzgK7awC4He1WX4b5d1cLbY14dm8hvHNkMBU8ELK
-  endpoint: mqtts://47.101.142.224:9083
+  peerId: ${BOSON_TEST_MESSAGING_PEER_ID}
+  endpoint: mqtts://${BOSON_TEST_MESSAGING_HOST}:${BOSON_TEST_MESSAGING_PORT}
 
 client:
   #userId: 81K81E9rwgDnSwfBMminErD7kMxAJjwFt6etCh6zB5Pu

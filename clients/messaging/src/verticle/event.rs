@@ -21,7 +21,6 @@
 use std::collections::HashMap;
 use boson_api::Id;
 use crate::{
-    channel::Channel,
     contact::Contact,
     InviteTicket,
     message::Message,

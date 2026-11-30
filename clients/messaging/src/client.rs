@@ -26,10 +26,10 @@ use std::{
 };
 
 use boson_api::{
-    Id, Result, errors::{
-        ArgumentError,
-        StateError,
-    }, id, logger, signature
+    Id,
+    Result,
+    errors::{ArgumentError, StateError},
+    logger, signature
 };
 
 use crate::{
@@ -40,7 +40,7 @@ use crate::{
     contact::Contact,
     ContactListener,
     FriendRequestListener,
-    invite_ticket::InviteTicket,
+    InviteTicket,
     message::{ Message, MessageBuilder},
     MessageListener,
     options::Options,
@@ -59,12 +59,8 @@ use crate::internal::{
         VerticleOptions,
     },
     PhotonContact,
-    PhotonChannel,
     ClientConnectionListener
 };
-
-/// Default maximum number of messages returned by a range query.
-pub const DEFAULT_MESSAGES_LIMIT: usize = 100;
 
 struct ClientListeners {
     connection: Arc<dyn ConnectionListener>,
@@ -244,8 +240,6 @@ impl FriendRequestListener for ClientListeners {
         });
     }
 }
-
-/// The Boson Messaging Client implementation.
 pub struct Client {
     options: Arc<Options>,
 
@@ -288,8 +282,6 @@ impl Client {
     }
 
     /// Installs the process-wide logger, but only if nobody else has yet.
-    ///
-    /// Kept out of `new` so the global side effect is visible in one place.
     fn setup_logging(options: &Options) {
         if log::max_level() != log::LevelFilter::Off {
             return;
@@ -392,6 +384,9 @@ impl Client {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Conversations
+// ---------------------------------------------------------------------------
 #[cfg_attr(doc, doc = "Conversations API")]
 impl Client {
     pub async fn conversation(&self, id: &Id) -> Result<Option<Conversation>> {

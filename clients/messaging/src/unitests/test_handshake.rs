@@ -20,43 +20,40 @@
 
 use crate::internal::handshake::*;
 
-#[test]
+        #[test]
 fn test_friend_request() {
-    let timestamp = 42_i64;
+    let tm = 42_i64;
     let hello = Some("hello from the other side".to_string());
-    let handshake = Handshake::friend_request(hello.clone(), timestamp);
+    let hs = Handshake::friend_request(hello.clone(), tm);
 
-    assert_eq!(handshake.timestamp, timestamp);
-    assert_eq!(handshake.body, HandshakeType::FriendRequest(hello.clone()));
-    assert!(handshake.from.is_none());
+    assert_eq!(hs.timestamp, tm);
+    assert_eq!(hs.body, Body::FriendRequest(hello.clone()));
+    assert!(hs.from.is_none());
 
-    let encoded = handshake.serialize();
-    let decoded = Handshake::deserialize(&encoded)
+    let encoded = hs.serialize();
+    let decoded = Handshake::parse(&encoded)
             .expect("friend request should deserialize");
 
-    assert_eq!(decoded.timestamp, timestamp);
-    assert_eq!(decoded.body, HandshakeType::FriendRequest(hello));
+    assert_eq!(decoded.timestamp, tm);
+    assert_eq!(decoded.body, Body::FriendRequest(hello));
     assert!(decoded.from.is_none());
 }
 
 #[test]
 fn test_friend_request_accept() {
-    let timestamp = 43_i64;
+    let tm = 43_i64;
     let session_key = vec![7_u8; 64];
-    let handshake = Handshake::friend_request_accept(session_key.clone(), timestamp);
+    let hs = Handshake::friend_request_accept(session_key.clone(), tm);
 
-    assert_eq!(handshake.timestamp, timestamp);
-    assert_eq!(
-        handshake.body,
-        HandshakeType::FriendRequestAccept(session_key.clone())
-    );
-    assert!(handshake.from.is_none());
+    assert_eq!(hs.timestamp, tm);
+    assert_eq!(hs.body, Body::FriendRequestAccept(session_key.clone()));
+    assert!(hs.from.is_none());
 
-    let encoded = handshake.serialize();
-    let decoded = Handshake::deserialize(&encoded)
+    let encoded = hs.serialize();
+    let decoded = Handshake::parse(&encoded)
             .expect("friend request accept should deserialize");
 
-    assert_eq!(decoded.timestamp, timestamp);
-    assert_eq!(decoded.body, HandshakeType::FriendRequestAccept(session_key));
+    assert_eq!(decoded.timestamp, tm);
+    assert_eq!(decoded.body, Body::FriendRequestAccept(session_key));
     assert!(decoded.from.is_none());
 }

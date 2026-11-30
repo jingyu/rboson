@@ -20,23 +20,22 @@
 
 use boson::director::{Client, Options, UserRegistration};
 use boson::{signature::KeyPair, Id, Result};
+use crate::testenv;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 const DEFAULT_DIRECTOR_SCHEME: &str = "https";
-const DEFAULT_DIRECTOR_IP: &str = "47.101.142.224";
+const DEFAULT_DIRECTOR_HOST: &str = "127.0.0.1";
 const DEFAULT_DIRECTOR_PORT: u16 = 9000;
-const DEFAULT_DIRECTOR_NODEID: &str = "GhVW54uEd179PzRPpaiENKZuMezMNExTP6bXRK3rLDAQ";
-
-const DEFAULT_USER_ID: &str = "4WF77gvegeWyeGProxCxX2V1o996vneixdnewuE2XUpg";
-const DEFAULT_USER_KEY: &str = "0xbc12dc1054f83fcf0eba7720b706b369b58069c7e3b453be8d1f5493f69d72d13410da72883c6da7a6be00c2e5d70bbbf9a90c10bb099d01a656af2955e4af79";
 
 fn get_director_url() -> String {
-    format!(
-        "{}://{}:{}",
-        DEFAULT_DIRECTOR_SCHEME, DEFAULT_DIRECTOR_IP, DEFAULT_DIRECTOR_PORT
-    )
+    let host = testenv::var("BOSON_TEST_DIRECTOR_HOST")
+        .unwrap_or_else(|| DEFAULT_DIRECTOR_HOST.to_string());
+    let port = testenv::var("BOSON_TEST_DIRECTOR_PORT")
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_DIRECTOR_PORT);
+    format!("{DEFAULT_DIRECTOR_SCHEME}://{host}:{port}")
 }
 
 #[cfg(test)]
@@ -57,7 +56,9 @@ mod tests {
             .await
             .expect("Failed to fetch node ID");
         println!("Successfully fetched node ID: {}", node_id.to_base58());
-        assert_eq!(node_id.to_base58(), DEFAULT_DIRECTOR_NODEID);
+        if let Some(expected) = testenv::var("BOSON_TEST_DIRECTOR_NODE_ID") {
+            assert_eq!(node_id.to_base58(), expected);
+        }
 
         let status = client
             .fetch_node_status()
@@ -70,18 +71,38 @@ mod tests {
 
     #[tokio::test]
     async fn test_login_and_fetch_profile() -> Result<()> {
-        let user_key = DEFAULT_USER_KEY
-            .parse::<KeyPair>()
-            .expect("Failed to parse user key");
-        let user_id = Id::from(user_key.public_key());
-        assert_eq!(user_id.to_base58(), DEFAULT_USER_ID);
+        let url = get_director_url();
+        let configured_user_key = testenv::var("BOSON_TEST_DIRECTOR_USER_KEY");
 
-        let options = Options::new(get_director_url())?
+        let (user_key, registered) = match configured_user_key {
+            Some(value) => (value.parse::<KeyPair>()?, false),
+            None => (KeyPair::random(), true),
+        };
+        let user_id = Id::from(user_key.public_key());
+
+        let mut options = Options::new(url)?
             .with_user_id(user_id)
             .with_user_private_key(user_key.private_key().clone())
             .with_insecure(true);
-        let client = Client::new(options)?;
 
+        if registered {
+            let device_key = KeyPair::random();
+            let name = format!("user_{:08x}", rand::random::<u32>());
+            let registration = UserRegistration::new()
+                .with_name(name)
+                .with_email(format!("user_{:08x}@example.com", rand::random::<u32>()))
+                .with_bio("Registered via Director client apitest")
+                .with_passphrase("test_secret_123")
+                .with_initial_device("APITestDevice", "BosonAPITest");
+            options = options.with_device_private_key(device_key.private_key().clone());
+            let client = Client::new(options)?;
+            client.register_user(&registration).await?;
+            let profile = client.get_profile().await?;
+            assert_eq!(profile.id(), user_id);
+            return Ok(());
+        }
+
+        let client = Client::new(options)?;
         let profile = client.get_profile().await?;
         println!("Successfully fetched profile: {profile}");
         assert_eq!(profile.id(), user_id);

@@ -110,27 +110,22 @@ impl PhotonFriendRequest {
         self.updated_at = timestamp;
     }
 
-    pub(crate) fn is_expired_at(&self, time: SystemTime) -> bool {
+    pub(crate) fn is_expired_ms(&self, timestamp: i64) -> bool {
         if self.accepted {
             return false;
         }
-        let now = boson_api::as_ms!(time) as i64;
-        now.saturating_sub(self.created_at) >= Self::EXPIRATION.as_millis() as i64
+        timestamp.saturating_sub(self.created_at) >= Self::EXPIRATION.as_millis() as i64
     }
 
-    pub fn is_expired(&self) -> bool {
-        self.is_expired_at(SystemTime::now())
-    }
-
-    pub fn created_at(&self) -> i64 {
+    pub(crate) fn created_ms(&self) -> i64 {
         self.created_at
     }
 
-    pub fn accepted_at(&self) -> Option<i64> {
+    pub(crate) fn accepted_ms(&self) -> Option<i64> {
         self.accepted_at.map(|v| v)
     }
 
-    pub fn updated_at(&self) -> i64 {
+    pub(crate) fn updated_ms(&self) -> i64 {
         self.updated_at
     }
 }
@@ -157,7 +152,7 @@ impl FriendRequestHandler for PhotonFriendRequest {
     }
 
     fn is_expired(&self) -> bool {
-        self.is_expired_at(SystemTime::now())
+        self.is_expired_ms(boson_api::as_ms!(SystemTime::now()) as i64)
     }
 
     fn created(&self) -> SystemTime {

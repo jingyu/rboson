@@ -219,7 +219,11 @@ impl MessagingRepository {
     }
 
     pub(crate) fn load_friend_request(&mut self, user_id: &Id) -> Result<Option<PhotonFriendRequest>> {
-        Ok(self.store.get_friend_request(user_id)?.map(Into::into))
+        Ok(
+            self.store
+                .get_friend_request(user_id)?
+                .map(Into::into)
+        )
     }
 
     pub(crate) fn load_friend_requests(&mut self) -> Result<Vec<PhotonFriendRequest>> {
@@ -555,10 +559,10 @@ impl From<&PhotonFriendRequest> for RecordFriendRequest {
             id: fr.user_id().as_bytes().to_vec(),
             initiator: fr.initiator_id().as_bytes().to_vec(),
             hello: fr.hello().map(ToOwned::to_owned),
-            created_at: fr.created_at() as i64,
-            updated_at: fr.updated_at() as i64,
+            created_at: boson_api::as_ms!(fr.created()) as i64,
+            updated_at: boson_api::as_ms!(fr.updated()) as i64,
             accepted: if fr.is_accepted() { 1 } else { 0 },
-            accepted_at: fr.accepted_at().unwrap_or(0) as i64,
+            accepted_at: fr.accepted().map(|value| boson_api::as_ms!(value) as i64).unwrap_or(0),
         }
     }
 }

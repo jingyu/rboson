@@ -23,6 +23,9 @@
 #![allow(unsafe_code, missing_docs)]
 
 #[cfg(test)]
+mod testenv;
+
+#[cfg(test)]
 mod core {
     mod cryptobox;
     mod id;

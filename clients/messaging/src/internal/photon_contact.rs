@@ -144,6 +144,57 @@ impl PhotonContact {
         }
     }
 
+    /*
+    pub(crate) fn new(
+        id: Id,
+        session_key: Vec<u8>,
+        name: Option<String>,
+        remark: Option<String>,
+        tags: Option<String>,
+        muted: bool,
+        blocked: bool,
+        created_at: i64,
+        updated_at: i64,
+        revision: i32,
+    ) -> Self {
+        Self {
+            contact: PhotonContact {
+                id,
+                contact_type: ContactType::Friend as i32,
+                session_key: Some(session_key),
+                name,
+                remark,
+                tags,
+                muted,
+                blocked,
+                created_at,
+                updated_at,
+                revision,
+                channel: None,
+            }
+        }
+    }
+
+    pub(crate) fn create(
+        id: Id,
+        session_key: Vec<u8>,
+        remark: Option<String>,
+    ) -> Self {
+        let created_at = boson_api::as_ms!(SystemTime::now()) as i64;
+        Self::new(
+            id,
+            session_key,
+            None,
+            remark,
+            None,
+            false,
+            false,
+            created_at,
+            created_at,
+            0,
+        )
+    }*/
+
     pub(crate) fn session_key(&self) -> Option<&[u8]> {
         self.session_key.as_deref()
     }

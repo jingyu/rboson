@@ -88,7 +88,7 @@ mod tests {
     #[test]
     fn test_is_bogon() {
         assert_eq!(
-            is_bogon(&"47.101.142.224:1234".parse::<SocketAddr>().unwrap()),
+            is_bogon(&"192.0.2.1:1234".parse::<SocketAddr>().unwrap()),
             false
         );
         assert_eq!(

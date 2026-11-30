@@ -46,7 +46,6 @@ use crate::{
     FriendRequestHandler,
     MessageListener,
     SessionListener,
-    ChannelMemberHandler
 };
 use crate::internal::{
     SessionContext,

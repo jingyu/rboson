@@ -48,14 +48,6 @@ pub(crate) mod photon_conversation;
 pub(crate) mod photon_friend_request;
 
 pub(crate) use {
-    handshake::{
-        Handshake,
-        HandshakeType,
-    },
-    notification::Notification,
-    photon_friend::PhotonFriend,
-    photon_friend_request::PhotonFriendRequest,
-
     channel_session_rotation::SessionKeyRotation as ChannelSessionKeyRotation,
     new_channel_info::NewChannelInfo,
     channel_info::ChannelInfo,
@@ -66,13 +58,14 @@ pub(crate) use {
     contact_mutation::{ContactMutation, MutationData},
     contact_opaque::OpaqueContact,
 
-
     photon_channel::PhotonChannel,
     photon_contact::PhotonContact,
     channel_member::PhotonChannelMember,
     photon_conversation::PhotonConversation,
     photon_message::PhotonMessage,
     photon_content::{ContentFormat, PhotonContent},
+    photon_friend::PhotonFriend,
+    photon_friend_request::PhotonFriendRequest,
 
     connection_listener::ClientConnectionListener,
     message_builder::ClientMessageBuilder,

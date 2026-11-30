@@ -254,7 +254,7 @@ mod bytes_in_bas64 {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub(super) fn serialize<S>(bytes: &[u8], se: S) -> StdResult<S::Ok, S::Error>
+    pub(super) fn _serialize<S>(bytes: &[u8], se: S) -> StdResult<S::Ok, S::Error>
     where
         S: Serializer,
     {
