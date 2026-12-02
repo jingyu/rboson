@@ -265,9 +265,8 @@ impl PhotonContact {
         )
     }
 
-    pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        serde_cbor::to_vec(self).map_err(|e|
-            EncodingError::new(format!("Serialization error: {e}")).into())
+    pub(crate) fn serialize(&self) -> Vec<u8> {
+        serde_cbor::to_vec(self).expect("Serializing PhotonContact failed")
     }
 }
 

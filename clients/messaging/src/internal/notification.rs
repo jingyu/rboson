@@ -73,7 +73,7 @@ pub(crate) enum Body {
     ChannelMemberLeave(Id),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct Notification {
     #[serde(rename = "id")]
     id: Id,
@@ -86,29 +86,15 @@ pub(crate) struct Notification {
 }
 
 impl Notification {
-    pub(crate) fn id(&self) -> &Id {
-        &self.id
-    }
-
     pub(crate) fn source(&self) -> &Id {
         &self.source
-    }
-
-    pub(crate) fn timestamp(&self) -> i64 {
-        self.timestamp
     }
 
     pub(crate) fn body(&self) -> &Body {
         &self.body
     }
 
-    pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        serde_cbor::to_vec(self).map_err(|e|
-            EncodingError::new(&format!("serializing notification error: {e}")).into()
-        )
-    }
-
-    pub(crate) fn deserialize(payload: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(payload: &[u8]) -> Result<Self> {
         serde_cbor::from_slice(payload).map_err(|e|
             EncodingError::new(&format!("deserializing notification error: {e}")).into()
         )

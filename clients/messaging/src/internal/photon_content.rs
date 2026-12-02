@@ -248,10 +248,8 @@ impl PhotonContent {
         Ok(())
     }
 
-    pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        serde_cbor::to_vec(self)
-            .map_err(|error| ArgumentError::new(
-                format!("Serialize Photon Content error: {}", error)).into())
+    pub(crate) fn serialize(&self) -> Vec<u8> {
+        serde_cbor::to_vec(self).expect("Serializing PhotonContent failed")
     }
 }
 

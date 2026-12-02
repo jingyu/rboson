@@ -686,7 +686,7 @@ impl From<&PhotonMessage> for RecordMessage {
         let payload = if !message.payload_bytes.is_empty() {
             Some(message.payload_bytes.clone())
         } else if let Some(content) = &message.content {
-            Some(content.serialize().unwrap())
+            Some(content.serialize())
         } else {
             None
         };

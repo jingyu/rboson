@@ -23,12 +23,8 @@ use serde::{Serialize, Deserialize};
 use boson_api::{
     utils,
     Id,
-    Result
 };
-use crate::{
-    Permission,
-    errors::EncodingError,
-};
+use crate::Permission;
 use super::{
     PhotonChannelMember,
     serde_utils::permission
@@ -124,15 +120,6 @@ impl ChannelInfo {
 
     pub(crate) fn members(&self) -> &[PhotonChannelMember] {
         &self.members
-    }
-
-     pub(crate) fn serialize(&self) -> Vec<u8> {
-        serde_cbor::to_vec(self).expect("serializing channel info error")
-    }
-    pub(crate) fn deserialize(payload: &[u8]) -> Result<Self> {
-        serde_cbor::from_slice(payload).map_err(|e|
-            EncodingError::new(&format!("deserializing channel info error: {e}")).into()
-        )
     }
 }
 

@@ -17,7 +17,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-use std::thread::JoinHandle;
+use std::{thread::JoinHandle, time::SystemTime};
 use tokio::sync::mpsc;
 use log::warn;
 
@@ -46,7 +46,6 @@ use super::{
     promise::Promise,
     event::{
         Event, Body,
-        MsgPaginationParams
     }
 };
 
@@ -132,47 +131,40 @@ impl VerticleClient {
         }).await
     }
 
-    pub(crate) async fn get_messages(
+    pub(crate) async fn get_messages_until(
         &self,
         conversation_id: Id,
-        until: Option<i64>,
-        limit: usize,
+        until: Option<SystemTime>,
+        limit: i32,
         offset: usize,
     ) -> Result<Vec<Message>> {
-        self.call(|promise| {
-            Event::GetMessages(Body(
-                MsgPaginationParams {
-                    conversation_id,
-                    until,
-                    limit: Some(limit),
-                    offset: Some(offset),
-                    begin: None,
-                    end: None,
-                },
+        let until = until
+            .map(|time| boson_api::as_ms!(time) as i64)
+            .unwrap_or(i64::MAX);
+        let messages = self.call(|promise| {
+            Event::GetMessagesUntil(Body(
+                (conversation_id, until, limit, offset),
                 promise,
             ))
-        }).await
+        }).await?;
+        Ok(messages.into_iter().map(|message| Box::new(message) as Message).collect())
     }
 
     pub(crate) async fn get_messages_in_range(
         &self,
         conversation_id: Id,
-        begin: i64,
-        end: i64,
+        begin: SystemTime,
+        end: SystemTime,
     ) -> Result<Vec<Message>> {
-        self.call(|promise| {
-            Event::GetMessages(Body(
-                MsgPaginationParams {
-                    conversation_id,
-                    until: None,
-                    limit: None,
-                    offset: None,
-                    begin: Some(begin),
-                    end: Some(end),
-                },
+        let begin = boson_api::as_ms!(begin) as i64;
+        let end = boson_api::as_ms!(end) as i64;
+        let messages = self.call(|promise| {
+            Event::GetMessagesInRange(Body(
+                (conversation_id, begin, end),
                 promise,
             ))
-        }).await
+        }).await?;
+        Ok(messages.into_iter().map(|message| Box::new(message) as Message).collect())
     }
 
     pub(crate) async fn remove_messages(&self, message_ids: Vec<i64>) -> Result<()> {

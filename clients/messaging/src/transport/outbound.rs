@@ -54,6 +54,7 @@ use crate::{
     FriendRequestHandler,
     InviteTicket,
     Message,
+    MessageOriginated,
 };
 use crate::internal::{
     ChannelSessionKeyRotation,
@@ -73,7 +74,6 @@ use crate::internal::{
 };
 use crate::rpc::{
     response,
-    response::Value as RValue,
     error::RPCError,
     request::RPCRequest,
 };
@@ -112,33 +112,38 @@ impl RpcServer {
     }
 
     /// Reads a page of history. Not implemented yet.
-    pub(crate) async fn get_messages(
+    pub(crate) async fn get_messages_until(
         &self,
-        conversation_id: &Id,
+        conversation_id: Id,
         until: Option<i64>,
-        limit: usize,
+        limit: i32,
         offset: usize,
-    ) -> Result<Vec<Message>> {
-        let messages = self.repository.borrow_mut().messages_before(
-            conversation_id,
+    ) -> Result<Vec<PhotonMessage>> {
+        if limit <= 0 {
+            return Err(ArgumentError::new("limit must be positive").into());
+        }
+        let limit = limit as usize;
+        self.repository.borrow_mut().messages_before(
+            &conversation_id,
             until.unwrap_or(i64::MAX),
             limit,
             offset,
-        )?;
-        Ok(messages.into_iter().map(|message| Box::new(message) as Message).collect())
+        )
     }
 
-    /// Reads history in a timestamp range. Not implemented yet.
     pub(crate) async fn get_messages_in_range(
         &self,
-        conversation_id: &Id,
+        conversation_id: Id,
         begin: i64,
         end: i64,
-    ) -> Result<Vec<Message>> {
-        let messages = self.repository
+    ) -> Result<Vec<PhotonMessage>> {
+        if begin > end {
+            return Err(ArgumentError::new(
+                "begin must be less than or equal to end").into());
+        }
+        self.repository
             .borrow_mut()
-            .messages_in_range(conversation_id, begin, end)?;
-        Ok(messages.into_iter().map(|message| Box::new(message) as Message).collect())
+            .messages_in_range(&conversation_id, begin, end)
     }
 
     /// Removes a message. Not implemented yet.
@@ -166,20 +171,26 @@ impl RpcServer {
 
     pub(crate) async fn get_sessions(&self) -> Result<Vec<SessionInfo>> {
         let request = RPCRequest::list_sessions(0);
-
         let result = self.send_rpccall(self.peer_id(), request).await?;
         let response::Value::SessionList(sessions) = result else {
-            return Err(EncodingError::new("RPC result is not a session list").into());
+            return Err(EncodingError::new(
+                "RPC result is not a session list").into());
         };
-
         Ok(sessions)
     }
 
     pub(crate) async fn revoke_session(&self, device_id: &Id) -> Result<()> {
-        assert!(device_id != self.device_id());
+        if device_id == self.device_id() {
+            return Err(ArgumentError::new(
+                "Cannot revoke the current session").into());
+        }
 
         let request = RPCRequest::revoke_session(0, *device_id);
-        let _ = self.send_rpccall(self.peer_id(), request).await?;
+        let result = self.send_rpccall(self.peer_id(), request).await?;
+        let response::Value::SessionRevoke(_) = result else {
+            return Err(EncodingError::new(
+                "RPC result is not a session revoke response").into());
+        };
         Ok(())
     }
 
@@ -188,66 +199,62 @@ impl RpcServer {
         user_id: &Id,
         hello: Option<String>
     ) -> Result<()> {
-        assert!(
-            user_id != self.user_identity.id(),
-            "Cannot send a friend request to yourself"
-        );
+        if user_id == self.user_identity.id() {
+            return Err(ArgumentError::new(
+                "Cannot send a friend request to yourself").into());
+        }
 
         let timestamp = self.origin_timestamp();
         let handshake = Handshake::friend_request(hello.clone(), timestamp);
         let payload = handshake.serialize();
-
-        let fr = PhotonFriendRequest::new(
+        let request = PhotonFriendRequest::new(
             *user_id,
             *self.user_identity.id(),
             hello,
             timestamp,
         );
-
-        // TODO: cache to repository.
-        self.put_friend_request(&fr)?;
-
-        let message_id  = Self::message_id(self.device_id(), timestamp)?;
         let message = PhotonMessage::outgoing(
-            message_id,
+            PhotonMessage::message_id(self.device_id(), timestamp)?,
             *user_id,
             MessageType::Handshake,
             timestamp,
-            Value::Bytes(payload.clone()),
+            Value::Bytes(payload),
         );
 
         info!("Sending friend request to {user_id}");
-
         if let Err(error) = self.send_message_internal(message).await {
             error!("Failed to send friend request to {user_id}: {error}");
-            // TODO: remove the cached friend_request.
-            let _ = self.remove_friend_request(user_id);
-            return Err(error.into());
+            return Err(error);
         }
 
+        if let Err(error) = self.put_friend_request(&request) {
+            warn!("Failed to cache pending friend request: {error}");
+            self.contact_sync_needed.set(true);
+        }
         info!("Friend request successfully sent to {user_id}");
         Ok(())
     }
 
     pub(crate) async fn accept_friend_request(&self, user_id: &Id) -> Result<()> {
-        let Some(mut fr) = self.friend_request(user_id) else {
+        let Some(mut request) = self.friend_request(user_id) else {
             return Err(StateError::new(
                 format!("No friend request found from {user_id}")));
         };
-        if fr.initiator_id() == self.user_id() {
+        if request.initiator_id() == self.user_id() {
             return Err(StateError::new(
                 "Can not accept the friend request from yourself"));
         }
-        if fr.is_accepted() {
+        if request.is_accepted() {
             return Err(StateError::new(
                 "Friend request has already been accepted"));
         }
-        if fr.is_expired() {
+        if request.is_expired() {
             return Err(StateError::new("Friend request has expired"));
         }
-
         if self.get_contact(user_id).await
-            .is_some_and(|v| v.is_blocked() || v.contact_type() == ContactType::Channel)
+            .is_some_and(|contact| {
+                contact.is_blocked() || contact.contact_type() == ContactType::Channel
+            })
         {
             return Err(StateError::new(
                 "Cannot accept a friend request from a blocked user or channel",
@@ -256,15 +263,21 @@ impl RpcServer {
 
         let session_key = signature::KeyPair::random();
         let session_sk = session_key.private_key().as_bytes().to_vec();
+        let session_identity = CryptoIdentity::from(session_key);
+        let encrypted_session_key = self.self_context
+            .borrow_mut()
+            .encrypt_into(&session_sk)
+            .map_err(|error| StateError::new(
+                &format!("Failed to encrypt session key: {error}")))?;
+
         let timestamp = self.origin_timestamp();
-        let handshake = Handshake::friend_request_accept(session_sk.clone(), timestamp);
-        let payload = handshake.serialize();
+        let handshake = Handshake::friend_request_accept(session_sk, timestamp);
         let message = PhotonMessage::outgoing(
-            Self::message_id(self.device_id(), timestamp)?,
+            PhotonMessage::message_id(self.device_id(), timestamp)?,
             *user_id,
             MessageType::Handshake,
             timestamp,
-            Value::Bytes(payload.clone()),
+            Value::Bytes(handshake.serialize()),
         );
 
         debug!("Sending friend request acceptance to {user_id}");
@@ -275,26 +288,24 @@ impl RpcServer {
         debug!("Friend request acceptance successfully sent to {user_id}");
 
         let now = boson_api::as_ms!(SystemTime::now()) as i64;
-        fr.accept(now);
-        info!("Accepted friend request from {user_id}");
-
-        self.put_friend_request(&fr)?;
+        request.accept(now);
+        if let Err(error) = self.put_friend_request(&request) {
+            warn!("Failed to cache accepted friend request: {error}");
+            self.contact_sync_needed.set(true);
+        }
         debug!("Friend request accepted, adding to contacts");
 
-        let encrypted_sk = self.self_context
-            .borrow_mut()
-            .encrypt_into(&session_sk)
-           .map_err(|error| StateError::new(
-                &format!("Failed to encrypt session key: {error}")))?;
-
-        self.add_friend_internal(*user_id, encrypted_sk, None).await?;
-
-        let session_identity = CryptoIdentity::from(session_key);
+        if let Err(error) = self
+            .add_friend_internal(*user_id, encrypted_session_key, None)
+            .await
+        {
+            warn!("Failed to add accepted friend {user_id} locally: {error}");
+            self.contact_sync_needed.set(true);
+        }
         self.session_contexts.lock().unwrap().insert(
             *user_id,
             self.session_context(*user_id, session_identity, false),
         );
-        self.friend_request_listener.on_friend_request_accepted(user_id);
         Ok(())
     }
 
@@ -332,22 +343,31 @@ impl RpcServer {
         session_key: Vec<u8>,
         remark: Option<String>,
     ) -> Result<()> {
+        if &user_id == self.user_id() {
+            return Err(ArgumentError::new(
+                "Cannot add yourself as a friend").into());
+        }
+        let session_identity = CryptoIdentity::try_from(session_key.as_slice())
+            .map_err(|error| ArgumentError::new(
+                format!("Invalid friend session key: {error}")))?;
 
-        assert!(
-            &user_id != self.user_id(),
-            "Cannot add yourself as a friend",
-        );
-
-        let session_identity = CryptoIdentity::try_from(session_key.as_slice())?;
-        let encrypted_sk = self.self_context.borrow_mut().encrypt_into(session_key.as_slice())
+        let encrypted_session_key = self.self_context
+            .borrow_mut()
+            .encrypt_into(session_key.as_slice())
             .map_err(|error| StateError::new(
                 &format!("Failed to encrypt session key: {error}")))?;
 
-        self.add_friend_internal(user_id, encrypted_sk, remark).await?;
         self.session_contexts.lock().unwrap().insert(
             user_id,
             self.session_context(user_id, session_identity, false),
         );
+        if let Err(error) = self
+            .add_friend_internal(user_id, encrypted_session_key, remark)
+            .await
+        {
+            self.session_contexts.lock().unwrap().remove(&user_id);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -394,28 +414,29 @@ impl RpcServer {
 
         friend.set_revision(revision);
         self.contacts_revision.set(revision);
-        self.put_contact(friend.contact()).await?;
+        if let Err(error) = self.put_contact(friend.contact()).await {
+            warn!("Failed to cache added friend: {error}");
+            self.contact_sync_needed.set(true);
+        }
         Ok(())
     }
 
     /// Blocks a user by marking their contact as blocked and syncing the change.
     pub(crate) async fn block_user(&self, user_id: &Id) -> Result<Contact> {
-        assert!(
-            user_id != self.user_id(),
-            "Cannot block yourself",
-        );
+        if user_id == self.user_id() {
+            return Err(ArgumentError::new("Cannot block yourself").into());
+        }
 
         let revision = self.contacts_revision.get();
         let now = boson_api::as_ms!(SystemTime::now()) as i64;
-
-        if let Some(existing) = self.get_contact(user_id).await {
+        let (mut contact, mutation) = if let Some(existing) = self.get_contact(user_id).await {
             if existing.contact_type() == ContactType::Channel {
                 return Err(ArgumentError::new(format!(
                     "Not a user: {user_id} is a channel"
-                ))
-                .into());
+                )).into());
             }
             if existing.is_blocked() {
+                // Already blocked locally: keep the operation idempotent.
                 self.blocked_contacts.lock().unwrap().insert(*user_id);
                 return Ok(Box::new(existing) as Contact);
             }
@@ -425,45 +446,49 @@ impl RpcServer {
                 .set_updated_at(now.max(existing.updated_at))
                 .set_revision(revision)
                 .build();
-
-            let mut existing = PhotonContact::from_contact(&blocked);
-            let opaque = existing.to_opaque_document(&self.user_identity)?;
+            let contact = PhotonContact::from_contact(&blocked);
+            let opaque = contact.to_opaque_document(&self.user_identity)?;
             let mutation = ContactMutation::update(revision, opaque);
-            let request = RPCRequest::contact_mutate(0, mutation);
-            let result = self.send_rpccall(self.peer_id(), request).await?;
-            let response::Value::ContactMutate(confirmed) = result else {
-                return Err(ArgumentError::new("Unexpected response type").into());
-            };
-
-            existing.set_revision(confirmed);
-            self.contacts_revision.set(confirmed);
-            self.put_contact(&existing).await?;
-            self.blocked_contacts.lock().unwrap().insert(*user_id);
-            return Ok(Box::new(existing) as Contact);
-        }
-
-        // Not a contact: an AUTO contact carries the blocked state. It has no
-        // session key, so it can never be mistaken for a friend.
-        let blocked = PhotonContact::new(*user_id, ContactType::Auto, now)
-            .edit()
-            .set_blocked(true)
-            .set_updated_at(now)
-            .set_revision(revision)
-            .build();
-        let mut blocked = PhotonContact::from_contact(&blocked);
-        let opaque = blocked.to_opaque_document(&self.user_identity)?;
-        let mutation = ContactMutation::add(revision, opaque);
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(confirmed) = result else {
-            return Err(ArgumentError::new("Unexpected response type").into());
+            (contact, mutation)
+        } else {
+            // Not a contact: an AUTO contact carries the blocked state. It has no
+            // session key, so it can never be mistaken for a friend.
+            let blocked = PhotonContact::new(*user_id, ContactType::Auto, now)
+                .edit()
+                .set_blocked(true)
+                .set_updated_at(now)
+                .set_revision(revision)
+                .build();
+            let contact = PhotonContact::from_contact(&blocked);
+            let opaque = contact.to_opaque_document(&self.user_identity)?;
+            let mutation = ContactMutation::add(revision, opaque);
+            (contact, mutation)
         };
 
-        blocked.set_revision(confirmed);
-        self.contacts_revision.set(confirmed);
-        self.put_contact(&blocked).await?;
+        let confirmed = self.submit_contact_mutation(mutation).await?;
+
+        contact.set_revision(confirmed);
+        if let Err(error) = self.put_contact(&contact).await {
+            warn!("Failed to cache blocked contact: {error}");
+            self.contact_sync_needed.set(true);
+        }
         self.blocked_contacts.lock().unwrap().insert(*user_id);
-        Ok(Box::new(blocked) as Contact)
+        Ok(Box::new(contact) as Contact)
+    }
+
+    async fn submit_contact_mutation(&self, mutation: ContactMutation) -> Result<i32> {
+        let request = RPCRequest::contact_mutate(0, mutation);
+        let response = self.send_rpccall(self.peer_id(), request).await?;
+        let response::Value::ContactMutate(confirmed) = response else {
+            return Err(EncodingError::new(
+                "RPC result is not a contact revision").into());
+        };
+        if confirmed < self.contacts_revision.get() {
+            return Err(StateError::new(
+                "Contact mutation revision is outdated").into());
+        }
+        self.contacts_revision.set(confirmed);
+        Ok(confirmed)
     }
 
     fn remove_contacts_cache(&self, revision: i32, contact_ids: &[Id]) {
@@ -472,172 +497,134 @@ impl RpcServer {
             .remove_contacts(revision, contact_ids)
         {
             warn!("Failed to remove contacts from repository: {error}");
+            self.contact_sync_needed.set(true);
         }
         for contact_id in contact_ids {
-            self.repository.borrow_mut().remove_channel(self.contacts_revision.get(), contact_id).ok();
+            if let Err(error) = self
+                .repository
+                .borrow_mut()
+                .remove_channel(revision, contact_id)
+            {
+                warn!("Failed to remove channel {contact_id} from repository: {error}");
+                self.contact_sync_needed.set(true);
+            }
             self.session_contexts.lock().unwrap().remove(contact_id);
             self.blocked_contacts.lock().unwrap().remove(contact_id);
         }
-        self.contacts_revision.set(revision);
-        self.contact_listener.on_contacts_removed(contact_ids);
     }
 
-    fn clear_contacts_cache(&self) {
-        let revision = self.contacts_revision.get();
+    fn clear_contacts_cache(&self, revision: i32) {
         if let Err(error) = self.repository.borrow_mut().clear_contacts(revision) {
             warn!("Failed to clear contacts from repository: {error}");
+            self.contact_sync_needed.set(true);
         }
         self.session_contexts.lock().unwrap().clear();
         self.blocked_contacts.lock().unwrap().clear();
-        self.contact_listener.on_contacts_cleared();
     }
 
     pub(crate) async fn create_channel(&self, mut nci: NewChannelInfo) -> Result<PhotonChannel> {
         let session_sk = nci.session_key().to_vec();
-        let encrypted_sk  = self.self_context.borrow_mut().encrypt_into(
-                nci.session_key()
-            ).map_err(|e|
-                EncodingError::new(format!("Failed to encrypt session key: {}", e))
-            )?;
+        let session_identity = CryptoIdentity::try_from(session_sk.as_slice())
+            .map_err(|error| ArgumentError::new(
+                format!("Invalid channel session key: {error}")))?;
+        let encrypted_sk = self.self_context
+            .borrow_mut()
+            .encrypt_into(nci.session_key())
+            .map_err(|error| EncodingError::new(
+                format!("Failed to encrypt session key: {error}")))?;
         nci.updated_encrypted_key(encrypted_sk);
+
         let request = RPCRequest::create_channel(0, nci);
         let result = self.send_rpccall(self.peer_id(), request).await?;
         let response::Value::ChannelCreate(ci) = result else {
-            return Err(EncodingError::new("Rpc result is not channel info").into());
+            return Err(EncodingError::new("RPC result is not channel info").into());
         };
-
-        // The session key is self-encrypted, same as the one just sent to the server.
-        let mut channel = PhotonChannel::from(&ci, ci.session_key().map(|key| key.to_vec()));
-
-        // Register the session so the new channel can send/receive right away.
-        let session_identity = CryptoIdentity::try_from(session_sk.as_slice()).unwrap();
-        self.session_contexts.lock().unwrap().insert(
-            *channel.id(),
-            self.session_context(*channel.id(), session_identity, true),
-        );
-
-        // 2. Save the channel (and its members, if any) locally first for a responsive UI.
-        self.put_channel(&channel)?;
-
-        // 3. Add the channel as a new contact (sync cross all devices)
-        let opaque_data = channel.serialize();
-        let opaque_contact = channel.to_opaque(opaque_data);
-        let mutation = ContactMutation::add(self.contacts_revision.get(), opaque_contact);
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(revision) = result else {
+        if ci.session_id() != session_identity.id() {
             return Err(EncodingError::new(
-                "RPC result is not contact mutate response").into());
-        };
+                "Channel session ID does not match the created session key").into());
+        }
 
-        channel.set_revision(revision);
-        self.contacts_revision.set(revision);
-        self.put_channel(&channel)?;
+        let mut channel = PhotonChannel::from(
+            &ci,
+            ci.session_key().map(|key| key.to_vec()),
+        );
+        self.install_channel_session(*channel.id(), session_identity);
+        self.register_channel_contact(&mut channel).await;
         Ok(channel)
     }
 
     pub(crate) async fn delete_channel(&self, channel_id: &Id) -> Result<()> {
-        let Some(channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(format!(
-                "Channel {channel_id} does not exist")).into());
-        };
-        if channel.owner() != self.user_id() {
-            return Err(StateError::new("Only the owner can delete the channel"));
-        }
+        let channel = self.require_channel(channel_id)?;
+        self.require_channel_owner(&channel)?;
 
         let request = RPCRequest::delete_channel(0);
         let result = self.send_rpccall(channel_id, request).await?;
-        let response::Value::ChannelDelete(_) = &result else {
+        let response::Value::ChannelDelete(_) = result else {
             return Err(EncodingError::new(
                 "The response is not for delete channel RPC").into());
         };
 
-        let mutation = ContactMutation::remove(
-            self.contacts_revision.get(),
-            vec![*channel_id]
-        );
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(revision) = result else {
-            return Err(EncodingError::new(
-                "RPC result is not contact mutate response").into());
-        };
-        if revision < self.contacts_revision.get() {
-            return Err(StateError::new(
-                "Contact removal revision is outdated").into());
-        }
-        self.contacts_revision.set(revision);
-        self.remove_contact(channel_id).await;
-        self.contact_listener.on_contacts_removed(&[*channel_id]);
+        self.remove_channel_contact(channel_id).await;
         Ok(())
     }
 
     pub(crate) async fn join_channel(&self, ticket: InviteTicket) -> Result<PhotonChannel> {
-        assert!(
-            ticket.is_genuine(),
-            "Invite ticket is not genuine"
-        );
-        assert!(
-            !ticket.is_expired(),
-            "Invite ticket is expired"
-        );
-        assert!(
-            ticket.invitee().is_some_and(|id| id == self.user_id()),
-            "Invite ticket is not for this user, only invitee can join the channel"
-        );
+        if !ticket.is_genuine() {
+            return Err(ArgumentError::new("Invite ticket is not genuine").into());
+        }
+        if ticket.is_expired() {
+            return Err(ArgumentError::new("Invite ticket is expired").into());
+        }
+        if !ticket.invitee().is_some_and(|id| id == self.user_id()) {
+            return Err(ArgumentError::new(
+                "Invite ticket is not for this user, only invitee can join the channel"
+            ).into());
+        }
 
-        // check the session key is valid and re-entry with self-encryption context.
         let session_sk = if ticket.is_named_ticket() {
             self.user_identity.decrypt_into(
                 ticket.inviter(),
-                ticket.session_key()
+                ticket.session_key(),
             ).map_err(|_| ArgumentError::new("Invalid session key"))?
         } else {
             ticket.session_key().to_vec()
         };
         let session_key = signature::KeyPair::try_from(session_sk.as_slice())
             .map_err(|_| ArgumentError::new("Invalid session key"))?;
-
         let session_id = Id::from(session_key.public_key());
         if ticket.session_id() != &session_id {
             return Err(ArgumentError::new(
-                "Invitation session key does not match session ID"));
+                "Invitation session key does not match session ID").into());
         }
+
         self.self_context.borrow_mut().reset_nonce();
-        let encrypted_sk = self.self_context.borrow_mut().encrypt_into(
-            &session_sk
-        ).map_err(|e|
-            EncodingError::new(format!("Failed to encrypt session key: {}", e))
-        )?;
-
+        let encrypted_sk = self.self_context
+            .borrow_mut()
+            .encrypt_into(&session_sk)
+            .map_err(|error| EncodingError::new(
+                format!("Failed to encrypt session key: {error}")))?;
         let revised = ticket.revise(encrypted_sk);
+        let session_identity = CryptoIdentity::from(session_key);
 
-        // Check whether it has already joined the channel or not.
         if let Some(channel) = self.get_channel(ticket.channel_id()) {
             if channel.has_session_key() && channel.has_member(self.user_id()) {
                 return Err(StateError::new("Already joined the channel").into());
             }
         }
 
-        // Request to join channel.
         let request = RPCRequest::join_channel(0, revised);
-
         let result = match self.send_rpccall(ticket.channel_id(), request).await {
             Ok(result) => result,
             Err(error) => {
-                // The join may still have succeeded even when the RPC response is
-                // lost; the channel-join notification carries the local state.
+                // The join may still have succeeded when the RPC response is lost;
+                // the channel-join notification carries the local state.
                 if let Some(channel) = self.get_channel(ticket.channel_id()) {
                     if channel.has_member(self.user_id()) {
-                        let session_identity = CryptoIdentity::from(session_key);
-                        self.session_contexts.lock().unwrap().insert(
-                            *channel.id(),
-                            self.session_context(*channel.id(), session_identity, true),
-                        );
+                        self.install_channel_session(*channel.id(), session_identity);
                         return Ok(channel);
                     }
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
         let response::Value::ChannelJoin(ci) = result else {
@@ -649,51 +636,26 @@ impl RpcServer {
         }
         if ci.channel_id() != ticket.channel_id() {
             return Err(EncodingError::new(
-                "Channel ID in response does not match invitation"
-            ).into());
+                "Channel ID in response does not match invitation").into());
+        }
+        if ci.session_id() != &session_id {
+            return Err(EncodingError::new(
+                "Channel session ID does not match invitation").into());
         }
 
         let mut channel = PhotonChannel::from(
             &ci,
-            ci.session_key().map(|v|v.to_vec())
+            ci.session_key().map(|key| key.to_vec()),
         );
-
-        // Register the session so the joined channel can send/receive right away.
-        let session_identity = CryptoIdentity::from(session_key);
-        self.session_contexts.lock().unwrap().insert(
-            *channel.id(),
-            self.session_context(*channel.id(), session_identity, true),
-        );
-
-        // Save the channel (and its members, if any) locally first for a responsive UI.
-        self.put_channel(&channel)?;
-
-        // Add the channel as a new contact (to sync cross all devices)
-        let opaque_data = channel.serialize();
-        let opaque_contact = channel.to_opaque(opaque_data);
-        let mutation = ContactMutation::add(self.contacts_revision.get(), opaque_contact);
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(revision) = result else {
-            return Err(EncodingError::new(
-                "RPC result is not contact mutate response").into());
-        };
-
-        channel.set_revision(revision);
-        self.contacts_revision.set(revision);
-        self.put_channel(&channel)?;
-
-        // self.channel_listener.on_joined_channel(&channel);
+        self.install_channel_session(*channel.id(), session_identity);
+        self.register_channel_contact(&mut channel).await;
         Ok(channel)
     }
 
     pub(crate) async fn leave_channel(&self, channel_id: &Id) -> Result<()> {
-        let Some(channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(
-                &format!("Channel {} is not existing", channel_id)));
-        };
+        let channel = self.require_channel(channel_id)?;
         if channel.owner() == self.user_id() {
-            return Err(StateError::new("The owner cannot leave the channel"));
+            return Err(StateError::new("The owner cannot leave the channel").into());
         }
 
         let request = RPCRequest::leave_channel(0);
@@ -703,26 +665,65 @@ impl RpcServer {
                 "RPC result is not channel leave response").into());
         };
 
+        self.remove_channel_contact(channel_id).await;
+        Ok(())
+    }
+
+    fn require_channel(&self, channel_id: &Id) -> Result<PhotonChannel> {
+        self.get_channel(channel_id).ok_or_else(|| {
+            StateError::new(format!("Channel {channel_id} does not exist")).into()
+        })
+    }
+
+    fn require_channel_owner(&self, channel: &PhotonChannel) -> Result<()> {
+        if channel.owner() != self.user_id() {
+            return Err(StateError::new(
+                "Only the owner can perform this operation").into());
+        }
+        Ok(())
+    }
+
+    fn install_channel_session(&self, channel_id: Id, session_identity: CryptoIdentity) {
+        self.session_contexts.lock().unwrap().insert(
+            channel_id,
+            self.session_context(channel_id, session_identity, true),
+        );
+    }
+
+    async fn register_channel_contact(&self, channel: &mut PhotonChannel) {
+        // Save locally first so the channel is usable before cross-device sync completes.
+        if let Err(error) = self.put_channel(channel) {
+            warn!("Failed to cache new channel: {error}");
+            self.contact_sync_needed.set(true);
+        }
+
+        let opaque = channel.to_opaque(channel.serialize());
+        let mutation = ContactMutation::add(self.contacts_revision.get(), opaque);
+        match self.submit_contact_mutation(mutation).await {
+            Ok(revision) => {
+                channel.set_revision(revision);
+                if let Err(error) = self.put_channel(channel) {
+                    warn!("Failed to cache channel contact: {error}");
+                    self.contact_sync_needed.set(true);
+                }
+            }
+            Err(error) => {
+                warn!("Failed to sync channel contact: {error}");
+                self.contact_sync_needed.set(true);
+            }
+        }
+    }
+
+    async fn remove_channel_contact(&self, channel_id: &Id) {
         let mutation = ContactMutation::remove(
             self.contacts_revision.get(),
-            vec![*channel_id]
+            vec![*channel_id],
         );
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(revision) = result else {
-            return Err(EncodingError::new(
-                "RPC result is not contact mutate response").into());
-        };
-        if revision < self.contacts_revision.get() {
-            return Err(StateError::new(
-                "Contact removal revision is outdated").into());
+        if let Err(error) = self.submit_contact_mutation(mutation).await {
+            warn!("Failed to sync channel contact removal: {error}");
+            self.contact_sync_needed.set(true);
         }
-        self.contacts_revision.set(revision);
         self.remove_contact(channel_id).await;
-        self.contact_listener.on_contacts_removed(&[*channel_id]);
-
-        //self.channel_listener.on_left_channel(&channel);
-        Ok(())
     }
 
     pub(crate) async fn create_invite_ticket(
@@ -730,45 +731,44 @@ impl RpcServer {
         channel_id: &Id,
         invitee: Option<Id>,
     ) -> Result<InviteTicket> {
-        let Some(channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(&format!(
-                "Channel {} does not exist", channel_id)));
+        let channel = self.require_channel(channel_id)?;
+        let Some(member) = channel.member(self.user_id()) else {
+            return Err(StateError::new("Not a member of the channel").into());
         };
-        let Some(om) = channel.member(self.user_id()) else {
-            return Err(StateError::new("Not a member of the channel"));
-        };
-
-        // check member and permission;
         if let Some(ref invitee) = invitee {
             if channel.has_member(invitee) {
-                return Err(ArgumentError::new("The invitee is already a channel member").into());
+                return Err(ArgumentError::new(
+                    "The invitee is already a channel member").into());
             }
         }
         match channel.permission() {
             Permission::Public | Permission::MemberInvite => {
-                if om.is_banned() {
-                    return Err(StateError::new("You are banned from the channel").into());
+                if member.is_banned() {
+                    return Err(StateError::new(
+                        "You are banned from the channel").into());
                 }
             }
             Permission::ModeratorInvite => {
-                if !om.is_moderator() && !om.is_owner() {
-                    return Err(StateError::new("You are not a moderator of the channel").into());
+                if !member.is_moderator() && !member.is_owner() {
+                    return Err(StateError::new(
+                        "You are not a moderator of the channel").into());
                 }
             }
             Permission::OwnerInvite => {
-                if !om.is_owner() {
-                    return Err(StateError::new("Insufficient permission: only the channel owner can invite").into());
+                if !member.is_owner() {
+                    return Err(StateError::new(
+                        "Insufficient permission: only the channel owner can invite").into());
                 }
             }
         }
+
         self.self_context.borrow_mut().reset_nonce();
-        let session_sk = self.self_context.borrow_mut().decrypt_into(
-            channel.session_key()
-        )?;
+        let session_sk = self.self_context
+            .borrow_mut()
+            .decrypt_into(channel.session_key())?;
         let session_key = signature::KeyPair::try_from(session_sk.as_slice())
-            .map_err(|e| {
-                EncodingError::new(&format!("Failed to create session key: {}", e))
-            })?;
+            .map_err(|error| EncodingError::new(
+                format!("Failed to create session key: {error}")))?;
         let session_id = Id::from(session_key.public_key());
         let session_sk = if let Some(ref invitee) = invitee {
             self.user_identity.encrypt_into(invitee, session_sk.as_slice())?
@@ -781,9 +781,11 @@ impl RpcServer {
             *channel_id,
             session_id,
             invitee,
-            boson_api::as_ms!(SystemTime::now() + Duration::from_millis(InviteTicket::DEFAULT_EXPIRATION_MS)) as i64,
+            boson_api::as_ms!(
+                SystemTime::now() + Duration::from_millis(InviteTicket::DEFAULT_EXPIRATION_MS)
+            ) as i64,
             session_sk,
-        ).map_err(|e| e.into())
+        ).map_err(Into::into)
     }
 
     pub(crate) async fn transfer_channel_ownership(
@@ -791,39 +793,43 @@ impl RpcServer {
         channel_id: &Id,
         new_owner: Id,
     ) -> Result<()> {
-        let Some(mut channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(
-                &format!("Channel {channel_id} is not existing")));
-        };
+        let mut channel = self.require_channel(channel_id)?;
         if channel.owner() != self.user_id() {
-            return Err(StateError::new("Only the channel owner can transfer ownership"));
+            return Err(StateError::new(
+                "Only the channel owner can transfer ownership").into());
         }
-        let _ = channel.try_load_members()?;
+        channel.try_load_members()?;
 
         let Some(target) = channel.member(&new_owner) else {
-            return Err(StateError::new("New owner is not a member of the channel"));
+            return Err(StateError::new(
+                "New owner is not a member of the channel").into());
         };
         if target.is_banned() {
-            return Err(StateError::new("New owner is banned from the channel"));
+            return Err(StateError::new(
+                "New owner is banned from the channel").into());
         }
         if &new_owner == channel.owner() {
-            return Err(ArgumentError::new("The new owner is already the channel owner").into());
+            return Err(ArgumentError::new(
+                "The new owner is already the channel owner").into());
         }
 
         let request = RPCRequest::transfer_channel_ownership(0, new_owner);
         let result = self.send_rpccall(channel_id, request).await?;
         let response::Value::ChannelOwnershipTransfer(_) = result else {
-            return Err(StateError::new("Unexpected response for channel ownership transfer"));
+            return Err(StateError::new(
+                "Unexpected response for channel ownership transfer").into());
         };
 
         let updated = channel.edit_channel()
             .set_owner(new_owner)
             .build();
-
-        let _ = self.repository
+        if let Err(error) = self.repository
             .borrow_mut()
-            .put_channel_locally(&updated);
-        // TODO: invalidate contact cache or channel cache;
+            .put_channel_locally(&updated)
+        {
+            warn!("Failed to cache transferred channel owner: {error}");
+            self.contact_sync_needed.set(true);
+        }
         Ok(())
     }
 
@@ -832,12 +838,10 @@ impl RpcServer {
         channel_id: Id,
         session_key: Option<Vec<u8>>,
     ) -> Result<()> {
-        // TODO: DO NOT DELETE until the function is fully refinemented.
-        let Some(channel) = self.get_channel(&channel_id) else {
-            return Err(StateError::new("Channel not found").into());
-        };
+        let channel = self.require_channel(&channel_id)?;
         if channel.owner() != self.user_id() {
-            return Err(StateError::new("Only the channel owner can rotate the session key"));
+            return Err(StateError::new(
+                "Only the channel owner can rotate the session key").into());
         }
 
         let keypair = match session_key {
@@ -854,41 +858,43 @@ impl RpcServer {
                 .tx_crypto_context()?
                 .encrypt_into(keypair.private_key().as_ref())?
         };
-
         let session_id = Id::from(keypair.public_key());
-        let rotation = ChannelSessionKeyRotation::new(session_id, encrypted_key);
-        let request = RPCRequest::rotate_channel_session_key(0, rotation);
-
-        let result = self.send_rpccall(&channel_id, request).await?;
-        let _ = result;
-
         self.self_context.borrow_mut().reset_nonce();
-        let stored_key = self.self_context.borrow_mut().encrypt_into(
-            keypair.private_key().as_ref()
-        ).map_err(|e| {
-            EncodingError::new(format!("Failed to encrypt session key: {}", e))
-        })?;
+        let stored_key = self.self_context
+            .borrow_mut()
+            .encrypt_into(keypair.private_key().as_ref())
+            .map_err(|error| EncodingError::new(
+                format!("Failed to encrypt session key: {error}")))?;
+        let rotation = ChannelSessionKeyRotation::new(session_id, encrypted_key);
+        let session_identity = CryptoIdentity::from(keypair);
+
+        let request = RPCRequest::rotate_channel_session_key(0, rotation);
+        let result = self.send_rpccall(&channel_id, request).await?;
+        let response::Value::ChannelSessionKeyRotate(_) = result else {
+            return Err(StateError::new(
+                "Unexpected response for rotate_channel_session_key").into());
+        };
+
         let updated = channel.edit_channel()
             .set_session_key(stored_key)
             .build();
-        self.session_contexts.lock().unwrap().insert(
-            channel_id,
-            self.session_context(channel_id, CryptoIdentity::from(keypair), true),
-        );
-        self.put_channel(&updated)?;
+        self.install_channel_session(channel_id, session_identity);
+        if let Err(error) = self.put_channel(&updated) {
+            warn!("Failed to cache rotated channel session: {error}");
+            self.contact_sync_needed.set(true);
+        }
         Ok(())
     }
 
     pub(crate) async fn update_channel_info(&self, channel: PhotonChannel) -> Result<()> {
-        let Some(origin) = self.get_channel(channel.id()) else {
-            return Err(StateError::new(&format!("Channel {} not found", channel.id())).into());
-        };
-        if channel.owner() != self.user_id() {
-            return Err(StateError::new("Only the channel owner can update channel information"));
+        let origin = self.require_channel(channel.id())?;
+        if origin.owner() != self.user_id() {
+            return Err(StateError::new(
+                "Only the channel owner can update channel information").into());
         }
-
         if origin == channel {
-            return Err(ArgumentError::new("Channel information has not changed").into());
+            return Err(ArgumentError::new(
+                "Channel information has not changed").into());
         }
 
         let mut changes = ChannelInfoUpdate::new();
@@ -905,17 +911,25 @@ impl RpcServer {
             changes = changes.set_announce(channel.is_announced());
         }
 
+        if changes.is_empty() {
+            return Err(ArgumentError::new(
+                "Channel information has not changed").into());
+        }
+
         let request = RPCRequest::update_channel_info(0, changes);
-        let result  = self.send_rpccall(channel.id(), request).await?;
-        let response::Value::ChannelInfoUpdate(_) = &result else {
+        let result = self.send_rpccall(channel.id(), request).await?;
+        let response::Value::ChannelInfoUpdate(_) = result else {
             return Err(StateError::new(
-                "Unexpected response for update_channel_info"));
+                "Unexpected response for update_channel_info").into());
         };
 
-        // TODO: invalidate contact cache;
-        let _ = self.repository
+        if let Err(error) = self.repository
             .borrow_mut()
-            .put_channel_locally(&channel);
+            .put_channel_locally(&channel)
+        {
+            warn!("Failed to cache updated channel information: {error}");
+            self.contact_sync_needed.set(true);
+        }
         Ok(())
     }
 
@@ -925,44 +939,34 @@ impl RpcServer {
         members: Vec<Id>,
         role: Role,
     ) -> Result<()> {
-        assert!(
-            !members.is_empty(),
-            "Members list cannot be empty"
-        );
-
-        assert!(
-            role != Role::Owner && role != Role::Banned,
-            "Cannot set role to owner or banned"
-        );
-
-        let Some(mut channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(&format!(
-                "Channel {} is not existing", channel_id)));
-        };
-
-        let _ = channel.try_load_members()?; // TODO: loading on-demanding.
-
-        let Some(member) = channel.member(self.user_id()) else {
-            return Err(StateError::new("Not a member of the channel").into());
-        };
-        if !member.is_owner() && !member.is_moderator() {
-            return Err(StateError::new(
-                "Only a channel owner or moderator",
-            ).into());
+        if members.is_empty() {
+            return Err(ArgumentError::new("No members specified").into());
+        }
+        if role == Role::Owner || role == Role::Banned {
+            return Err(ArgumentError::new(
+                "Owner and Banned roles cannot be assigned").into());
         }
 
-        let req = RPCRequest::update_channel_members_role(0, members.to_vec(), role);
-        let rsp = self.send_rpccall(channel_id, req).await?;
-        let RValue::ChannelMembersRoleUpdate(ids) = &rsp else {
+        let mut channel = self.require_channel(channel_id)?;
+        self.require_channel_moderator(&mut channel)?;
+
+        let request = RPCRequest::update_channel_members_role(0, members, role);
+        let result = self.send_rpccall(channel_id, request).await?;
+        let response::Value::ChannelMembersRoleUpdate(ids) = result else {
             return Err(StateError::new(
-                "Unexpected response for update_channel_members_role"));
+                "Unexpected response for update_channel_members_role").into());
         };
 
-        channel.invalidate_members();
-        self.repository
-            .borrow_mut()
-            .update_channel_members_role(channel_id, ids, role as i32)?;
-
+        if !ids.is_empty() {
+            channel.invalidate_members();
+            if let Err(error) = self.repository
+                .borrow_mut()
+                .update_channel_members_role(channel_id, &ids, role as i32)
+            {
+                warn!("Failed to cache channel member roles: {error}");
+                self.contact_sync_needed.set(true);
+            }
+        }
         Ok(())
     }
 
@@ -971,35 +975,29 @@ impl RpcServer {
         channel_id: &Id,
         members: Vec<Id>
     ) -> Result<()> {
-        assert!(
-            !members.is_empty(),
-            "Members list cannot be empty"
-        );
-
-        let Some(mut channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(&format!(
-                "Channel {} is not existing", channel_id)));
-        };
-        let Some(member) = channel.member(self.user_id()) else {
-            return Err(StateError::new("Not a member of the channel").into());
-        };
-        if !member.is_owner() && !member.is_moderator() {
-            return Err(StateError::new(
-                "Only a channel owner or moderator").into());
+        if members.is_empty() {
+            return Err(ArgumentError::new("No members specified").into());
         }
 
+        let mut channel = self.require_channel(channel_id)?;
+        self.require_channel_moderator(&mut channel)?;
+
         let request = RPCRequest::ban_channel_members(0, members);
-        let result  = self.send_rpccall(channel_id, request).await?;
-        let response::Value::ChannelMembersBan(ids) = &result else {
+        let result = self.send_rpccall(channel_id, request).await?;
+        let response::Value::ChannelMembersBan(ids) = result else {
             return Err(StateError::new(
                 "Unexpected response for ban_channel_members").into());
         };
 
         if !ids.is_empty() {
             channel.invalidate_members();
-            self.repository
+            if let Err(error) = self.repository
                 .borrow_mut()
-                .update_channel_members_role(channel_id, ids, Role::Banned as i32)?;
+                .update_channel_members_role(channel_id, &ids, Role::Banned as i32)
+            {
+                warn!("Failed to cache banned channel members: {error}");
+                self.contact_sync_needed.set(true);
+            }
         }
         Ok(())
     }
@@ -1009,35 +1007,29 @@ impl RpcServer {
         channel_id: &Id,
         members: Vec<Id>,
     ) -> Result<()> {
-        assert!(
-            !members.is_empty(),
-            "Members list cannot be empty"
-        );
-
-        let Some(mut channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(&format!(
-                "Channel {} is not existing", channel_id)));
-        };
-        let Some(member) = channel.member(self.user_id()) else {
-            return Err(StateError::new("Not a member of the channel").into());
-        };
-        if !member.is_owner() && !member.is_moderator() {
-            return Err(StateError::new(
-                "Only a channel owner or moderator").into());
+        if members.is_empty() {
+            return Err(ArgumentError::new("No members specified").into());
         }
+
+        let mut channel = self.require_channel(channel_id)?;
+        self.require_channel_moderator(&mut channel)?;
 
         let request = RPCRequest::unban_channel_members(0, members);
         let result = self.send_rpccall(channel_id, request).await?;
-        let response::Value::ChannelMembersUnban(ids) = &result else {
+        let response::Value::ChannelMembersUnban(ids) = result else {
             return Err(StateError::new(
                 "Unexpected response for unban_channel_members").into());
         };
 
         if !ids.is_empty() {
             channel.invalidate_members();
-            self.repository
+            if let Err(error) = self.repository
                 .borrow_mut()
-                .update_channel_members_role(channel_id, ids, Role::Member as i32)?;
+                .update_channel_members_role(channel_id, &ids, Role::Member as i32)
+            {
+                warn!("Failed to cache unbanned channel members: {error}");
+                self.contact_sync_needed.set(true);
+            }
         }
         Ok(())
     }
@@ -1047,35 +1039,41 @@ impl RpcServer {
         channel_id: &Id,
         members: Vec<Id>,
     ) -> Result<()> {
-        assert!(
-            !members.is_empty(),
-            "Members list cannot be empty"
-        );
-
-        let Some(mut channel) = self.get_channel(channel_id) else {
-            return Err(StateError::new(&format!(
-                "Channel {} is not existing", channel_id)));
-        };
-        let Some(member) = channel.member(self.user_id()) else {
-            return Err(StateError::new("Not a member of the channel").into());
-        };
-        if !member.is_owner() && !member.is_moderator() {
-            return Err(StateError::new(
-                "Only a channel owner or moderator").into());
+        if members.is_empty() {
+            return Err(ArgumentError::new("No members specified").into());
         }
 
+        let mut channel = self.require_channel(channel_id)?;
+        self.require_channel_moderator(&mut channel)?;
+
         let request = RPCRequest::remove_channel_members(0, members);
-        let rsp = self.send_rpccall(channel_id, request).await?;
-        let response::Value::ChannelMembersRemove(ids) = &rsp else {
+        let result = self.send_rpccall(channel_id, request).await?;
+        let response::Value::ChannelMembersRemove(ids) = result else {
             return Err(StateError::new(
                 "Unexpected response for remove_channel_members").into());
         };
 
         if !ids.is_empty() {
             channel.invalidate_members();
-            self.repository
+            if let Err(error) = self.repository
                 .borrow_mut()
-                .remove_channel_members(channel_id, ids)?;
+                .remove_channel_members(channel_id, &ids)
+            {
+                warn!("Failed to cache removed channel members: {error}");
+                self.contact_sync_needed.set(true);
+            }
+        }
+        Ok(())
+    }
+
+    fn require_channel_moderator(&self, channel: &mut PhotonChannel) -> Result<()> {
+        channel.try_load_members()?;
+        let Some(member) = channel.member(self.user_id()) else {
+            return Err(StateError::new("Not a member of the channel").into());
+        };
+        if !member.is_owner() && !member.is_moderator() {
+            return Err(StateError::new(
+                "Only a channel owner or moderator").into());
         }
         Ok(())
     }
@@ -1095,7 +1093,8 @@ impl RpcServer {
     pub(crate) async fn update_contact(&self, contact: PhotonContact) -> Result<()> {
         let contact_id = contact.id();
         let Some(origin) = self.get_contact(contact_id).await else {
-            return Err(StateError::new(&format!("Contact {} is not existing", contact_id)));
+            return Err(StateError::new(&format!(
+                "Contact {} is not existing", contact_id)));
         };
         if origin.remark() == contact.remark()
             && origin.tags() == contact.tags()
@@ -1104,7 +1103,6 @@ impl RpcServer {
         {
             return Err(StateError::new("No changes detected"));
         }
-
         if contact.revision() < origin.revision() {
             return Err(StateError::new(
                 "Updated contact version is older than the current version",
@@ -1119,72 +1117,47 @@ impl RpcServer {
             .set_revision(origin.revision().saturating_add(1))
             .build();
         let mut updated = PhotonContact::from_contact(&updated);
-
         let mutation = ContactMutation::update(
             self.contacts_revision.get(),
-            updated.to_opaque_document(&self.user_identity)?
+            updated.to_opaque_document(&self.user_identity)?,
         );
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(revision) = result else {
-            return Err(StateError::new("Unexpected response for contact mutate").into());
-        };
 
-        let local_revision = revision.max(origin.revision().saturating_add(1));
-        updated.set_revision(local_revision);
-        self.contacts_revision.set(revision);
+        let revision = self.submit_contact_mutation(mutation).await?;
+
+        updated.set_revision(revision.max(origin.revision().saturating_add(1)));
         if updated.is_blocked() {
             self.blocked_contacts.lock().unwrap().insert(*updated.id());
         } else {
             self.blocked_contacts.lock().unwrap().remove(updated.id());
         }
-        self.put_contact(&updated).await?;
-        let updated_contact: Contact = Box::new(updated);
-        self.contact_listener.on_contacts_updated(&[updated_contact]);
-
+        if let Err(error) = self.put_contact(&updated).await {
+            warn!("Failed to cache updated contact: {error}");
+            self.contact_sync_needed.set(true);
+        }
         Ok(())
     }
 
     pub(crate) async fn remove_contacts(&self, contact_ids: &[Id]) -> Result<()> {
-        assert!(
-            !contact_ids.is_empty(),
-            "No contact IDs specified"
-        );
+        if contact_ids.is_empty() {
+            return Err(ArgumentError::new("No contact IDs specified").into());
+        }
 
         let mutation = ContactMutation::remove(
             self.contacts_revision.get(),
-            contact_ids.to_vec()
+            contact_ids.to_vec(),
         );
-        let request = RPCRequest::contact_mutate(0, mutation);
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(revision) = result else {
-            return Err(EncodingError::new("RPC result is not a contact revision").into());
-        };
-        if revision < self.contacts_revision.get() {
-            return Err(StateError::new("Contact removal revision is outdated"));
-        }
+        let revision = self.submit_contact_mutation(mutation).await?;
 
         self.remove_contacts_cache(revision, contact_ids);
-        // TODO: adavance revision
         Ok(())
     }
 
     pub(crate) async fn clear_contacts(&self) -> Result<()> {
         let revision = self.contacts_revision.get();
         let mutation = ContactMutation::clear(revision);
-        let request = RPCRequest::contact_mutate(0, mutation);
+        let confirmed = self.submit_contact_mutation(mutation).await?;
 
-        let result = self.send_rpccall(self.peer_id(), request).await?;
-        let response::Value::ContactMutate(confirmed) = result else {
-            return Err(EncodingError::new("RPC result is not a contact revision").into());
-        };
-
-        if confirmed < revision || confirmed < self.contacts_revision.get() {
-            return Err(StateError::new("Contact clear revision is outdated"));
-        }
-
-        self.contacts_revision.set(confirmed);
-        self.clear_contacts_cache();
+        self.clear_contacts_cache(confirmed);
         Ok(())
     }
 
@@ -1310,7 +1283,7 @@ impl MessageBuilderHandler for SessionMessageBuilder {
                     Value::Bytes(body)
                 },
             };
-            let content_bytes = content.serialize()?;
+            let content_bytes = content.serialize();
             let (encrypted, session_context) = {
                 let mut sessions = this.friend_sessions.lock().unwrap();
                 let session = sessions
@@ -1497,7 +1470,7 @@ impl RpcServer {
             .pending_calls
             .register(timestamp, method, *recipient)?;
 
-        let message_id = crate::interfaces::generate_id(self.device_identity.id(), timestamp);
+        let message_id = PhotonMessage::message_id(self.device_identity.id(), timestamp)?;
         let message = PhotonMessage::outgoing(
             message_id,
             *recipient,

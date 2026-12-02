@@ -95,21 +95,19 @@ pub(super) fn handle(
             });
         }
 
-        Event::GetMessages(Body(params, promise)) => {
+        Event::GetMessagesUntil(Body((conversation_id, until, limit, offset), promise)) => {
             respond(pending, promise, async move {
-                match (params.begin, params.end) {
-                    (Some(begin), Some(end)) => {
-                        rpc.get_messages_in_range(&params.conversation_id, begin, end).await
-                    }
-                    _ => {
-                        rpc.get_messages(
-                            &params.conversation_id,
-                            params.until,
-                            params.limit.unwrap_or_default(),
-                            params.offset.unwrap_or_default(),
-                        ).await
-                    }
-                }
+                rpc.get_messages_until(
+                    conversation_id,
+                    Some(until),
+                    limit,
+                    offset,
+                ).await
+            });
+        }
+        Event::GetMessagesInRange(Body((conversation_id, begin, end), promise)) => {
+            respond(pending, promise, async move {
+                rpc.get_messages_in_range(conversation_id, begin, end).await
             });
         }
         Event::RemoveMessageList(Body(ids, promise)) => {

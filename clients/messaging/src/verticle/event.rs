@@ -32,6 +32,7 @@ use crate::internal::{
     PhotonConversation,
     PhotonFriendRequest,
     PhotonContact,
+    PhotonMessage,
     NewChannelInfo,
 };
 use super::promise::Promise;
@@ -47,7 +48,8 @@ pub(crate) enum Event {
     RemoveConversation(Body<Id, ()>),
     RemoveConversationList(Body<Vec<Id>, ()>),
 
-    GetMessages(Body<MsgPaginationParams, Vec<Message>>),
+    GetMessagesUntil(Body<(Id, i64, i32, usize), Vec<PhotonMessage>>),
+    GetMessagesInRange(Body<(Id, i64, i64), Vec<PhotonMessage>>),
     RemoveMessageList(Body<Vec<i64>, ()>),
     RemoveMessagesByConversation(Body<Id, ()>),
 
@@ -82,16 +84,6 @@ pub(crate) enum Event {
     UpdateContact(Body<PhotonContact, ()>),
     RemoveContacts(Body<Vec<Id>, ()>),
     ClearContacts(Body<(), ()>)
-}
-
-// Pagination for fetching messages within a conversation
-pub(crate) struct MsgPaginationParams {
-    pub(crate) conversation_id: Id,
-    pub(crate) until: Option<i64>,
-    pub(crate) limit: Option<usize>,
-    pub(crate) offset: Option<usize>,
-    pub(crate) begin: Option<i64>,
-    pub(crate) end : Option<i64>,
 }
 
 // Parameters for sending a content message

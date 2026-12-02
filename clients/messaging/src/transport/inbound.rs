@@ -25,8 +25,7 @@ use std::{
 };
 use serde::Deserialize;
 use serde_cbor::Value;
-use sha2::{Digest, Sha256};
-use log::{debug, error, info, warn, trace};
+use log::{error, info, warn, trace};
 
 use boson_api::{
     Result,
@@ -66,7 +65,6 @@ use crate::internal::{
     PhotonContact,
     PhotonMessage,
     PhotonConversation,
-    PhotonFriend,
     SessionContext,
     SyncType,
     Topic,
@@ -339,114 +337,142 @@ impl RpcServer {
     }
 
     async fn process_state_message(&self, message: PhotonMessage, from: &Id) -> Result<()> {
+        // Step 1: Decode the notification envelope.
         let Value::Bytes(payload) = &message.payload else {
-            return Err(EncodingError::new("Notification payload is not binary"));
+            warn!("Notification payload from {from} is not binary, ignored");
+            return Ok(());
         };
-
-        let notification = Notification::deserialize(payload)?;
-        if notification.source() == self.user_id() &&
-            notification.is_originated(self.device_id()) {
-
-            // This notification was triggered by an RPC request from this device.
-			// Since the local state was already updated via the RPC response,
-			// this redundant notification can be safely ignored.
-            trace!("The channel notification originated by this device, ignoring it");
-            return Ok(());
-        }
-
-        if self.peer_id() == from {
-            self.process_peer_notification(notification).await?;
-            return Ok(());
-        }
-
-        let channel = match self.get_channel(from) {
-            Some(c) => c,
-            None => {
-                let notification::Body::ChannelJoin(info) = notification.body() else {
-                    warn!("Received a notification for unknown channel {from}, ignoring it");
-                    return Ok(());
-                };
-
-                if info.session_key().is_none() {
-                    warn!("Recieved a channel join notification but missing session key from {from}, ignoring it");
-                    return Ok(());
-                }
-
-                let channel = PhotonChannel::from(info, None);
-                self.put_channel(&channel)?;
-                self.get_channel(from).ok_or_else(|| {
-                    StateError::new(&format!("Failed to create channel contact for {from}"))
-                })?
+        let notification = match Notification::parse(payload) {
+            Ok(notification) => notification,
+            Err(error) => {
+                warn!("Failed to parse notification from {from}: {error}");
+                return Ok(());
             }
         };
-        self.process_channel_notification(notification, channel)
-            .await
-            .map_err(|e| e.into())
+
+        // Step 2: Suppress notifications echoed by this device.
+        if notification.source() == self.user_id()
+            && notification.is_originated(self.device_id())
+        {
+            trace!("The notification originated by this device, ignored");
+            return Ok(());
+        }
+
+        // Step 3: Classify by target.
+        if self.peer_id() == from {
+            if let Err(error) = self.process_peer_notification(notification).await {
+                warn!("Failed to process peer notification: {error}");
+            }
+            return Ok(());
+        }
+
+        // Step 4: Resolve the channel, bootstrapping it for a join notification.
+        let channel = match self.get_channel(from) {
+            Some(channel) => channel,
+            None => {
+                let notification::Body::ChannelJoin(info) = notification.body() else {
+                    warn!("Received a notification for unknown channel {from}, ignored");
+                    return Ok(());
+                };
+                if info.session_key().is_none() {
+                    warn!("Received a channel join notification without a session key from {from}, ignored");
+                    return Ok(());
+                }
+                let channel = PhotonChannel::from(info, None);
+                if let Err(error) = self.put_channel(&channel) {
+                    warn!("Failed to create channel contact for {from}: {error}");
+                    self.contact_sync_needed.set(true);
+                    return Ok(());
+                }
+                match self.get_channel(from) {
+                    Some(channel) => channel,
+                    None => {
+                        warn!("Failed to load created channel contact for {from}, ignored");
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        // Step 5: Apply the channel notification.
+        if let Err(error) = self.process_channel_notification(notification, channel).await {
+            warn!("Failed to process channel notification from {from}: {error}");
+        }
+        Ok(())
     }
 
-    async fn process_peer_notification(&self, notif: Notification) -> Result<()> {
-        match notif.body() {
-            notification::Body::SessionNew(v) => {
-                self.session_listener.on_new_session(v);
+    async fn process_peer_notification(&self, notification: Notification) -> Result<()> {
+        match notification.body() {
+            notification::Body::SessionNew(session) => {
+                self.session_listener.on_new_session(session);
                 Ok(())
-            },
-            notification::Body::ContactSync(v) => {
-                self.apply_contact_sync(v).await?;
+            }
+            notification::Body::ContactSync(sync) => {
+                if let Err(error) = self.apply_contact_sync(sync).await {
+                    warn!("Failed to apply contact synchronization: {error}");
+                    return Ok(());
+                }
                 if self.connected.get() && !self.stopping.get() && !self.ready.replace(true) {
                     info!("Messaging session is ready");
                     self.notify_connection(|listener| listener.on_ready());
                 }
                 Ok(())
-            },
-            notification::Body::ChannelCreate(ci) => {
-                if ci.session_key().is_none() {
-                    return Err(StateError::new(
-                        &format!("Received a channel create notification but missing session key from {}, ignoring it",
-                        self.peer_id()),
-                    ));
-                }
+            }
+            notification::Body::ChannelCreate(info) => {
+                let Some(session_key) = info.session_key() else {
+                    warn!("Received a channel create notification without a session key, ignored");
+                    return Ok(());
+                };
+                trace!("Channel {} created", info.channel_id());
 
-                trace!("Channel {} created", ci.channel_id());
-                let session_key = ci.session_key().map(|v|v.to_vec());
-                let new_channel = PhotonChannel::from(ci, session_key);
-
-                // Save the channel to the local database immediately to provide a responsive UI.
-				// We bypass the official 'contactsRevision' update here because this is a local-only
-				// optimistic insert. The server will later broadcast a CONTACT_MUTATE notification
-				// triggered by the device that initiated the original CHANNEL_CREATE request,
-				// which will perform the formal, synchronized update of the contact list and revision state.
-
-                let channel = match self.get_channel(ci.channel_id()) {
-                    Some(existing) => {
-                        trace!("Channel {} already exists, skip to save the channel",
-                            ci.channel_id());
-                        existing
-                    }
+                let new_channel = PhotonChannel::from(info, Some(session_key.to_vec()));
+                let channel = match self.get_channel(info.channel_id()) {
+                    Some(existing) => existing,
                     None => {
-                        // Created on another of this user's own devices: the session
-                        // isn't registered on this one yet, so recover it from the
-                        // self-encrypted session key before the channel can be saved
-                        // or used (`put_channel` requires a registered session).
                         self.self_context.borrow_mut().reset_nonce();
-                        let session_sk = self.self_context.borrow_mut()
-                            .decrypt_into(new_channel.session_key())?;
-                        let session_identity = CryptoIdentity::try_from(session_sk.as_slice())?;
+                        let session_sk = match self.self_context
+                            .borrow_mut()
+                            .decrypt_into(new_channel.session_key())
+                        {
+                            Ok(key) => key,
+                            Err(error) => {
+                                warn!("Failed to decrypt created channel session key: {error}");
+                                return Ok(());
+                            }
+                        };
+                        let session_identity = match CryptoIdentity::try_from(session_sk.as_slice()) {
+                            Ok(identity) => identity,
+                            Err(error) => {
+                                warn!("Invalid created channel session key: {error}");
+                                self.contact_sync_needed.set(true);
+                                return Ok(());
+                            }
+                        };
+                        if info.session_id() != session_identity.id() {
+                            warn!("Created channel session ID does not match its session key, ignored");
+                            self.contact_sync_needed.set(true);
+                            return Ok(());
+                        }
                         self.session_contexts.lock().unwrap().insert(
                             *new_channel.id(),
                             self.session_context(*new_channel.id(), session_identity, true),
                         );
-                        self.put_channel(&new_channel)?;
+                        if let Err(error) = self.put_channel(&new_channel) {
+                            warn!("Failed to cache created channel: {error}");
+                            self.contact_sync_needed.set(true);
+                            return Ok(());
+                        }
                         new_channel
                     }
                 };
 
-                self.channel_listener.on_channel_created(&(Box::new(channel) as Box<dyn ChannelHandler>));
+                self.channel_listener
+                    .on_channel_created(&(Box::new(channel) as Box<dyn ChannelHandler>));
                 Ok(())
-            },
-            _ => {
-                Err(StateError::new(
-                    &format!("Received an unknown peer notification: ignoring it {notif:?}")
-                ))
+            }
+            body => {
+                warn!("Received an unknown peer notification: {body:?}");
+                Ok(())
             }
         }
     }
@@ -456,288 +482,355 @@ impl RpcServer {
         notification: Notification,
         mut channel: PhotonChannel
     ) -> Result<()> {
+        // Step 1: Classify the channel event.
         let channel_id = *channel.id();
         match notification.body() {
             notification::Body::ChannelDeletion => {
                 trace!("Channel {} deleted", channel_id);
 
-                let _ = self.repository
+                // Step 2: Apply local cleanup; failures are recoverable by resync.
+                if let Err(error) = self.repository
                     .borrow_mut()
-                    .remove_contact_locally(&channel_id);
+                    .remove_contact_locally(&channel_id)
+                {
+                    warn!("Failed to remove deleted channel {channel_id} locally: {error}");
+                    self.contact_sync_needed.set(true);
+                }
+                if let Err(error) = self.remove_contacts_internal(&[channel_id]).await {
+                    warn!("Failed to sync channel {channel_id} deletion: {error}");
+                    self.contact_sync_needed.set(true);
+                }
 
-                // TODO: contact_cache invalidate.
-
-                let _ = self.remove_contacts_internal(&[channel_id])
-                    .await
-                    .map(|_| debug!("Synced channel {} remove on CHANNEL_DELETE cross devices", channel_id))
-                    .map_err(|_| debug!("Failed to sync channel {} removal on CHANNEL_DELETE cross devices", channel_id));
-
-                self.channel_listener
-                    .on_channel_deleted(&channel.into());
+                // Step 3: Notify after applying the remote fact.
+                self.channel_listener.on_channel_deleted(&channel.into());
             }
             notification::Body::ChannelJoin(info) => {
                 trace!("Channel {} joined", channel_id);
+
+                // Step 2: Save the joined channel and its members.
                 if self.get_channel(&channel_id).is_none() {
-                    // Save the channel to the local database immediately to provide a responsive UI.
-					// We bypass the official 'contactsRevision' update here because this is a local-only
-					// optimistic insert. The server will later broadcast a CONTACT_MUTATE notification
-					// triggered by the device that initiated the original CHANNEL_CREATE request,
-					// which will perform the formal, synchronized update of the contact list and revision state.
-
-                    let _ = self.repository
+                    if let Err(error) = self.repository
                         .borrow_mut()
-                        .put_channel_locally(&channel);
-                } else {
-                    // ready synced the channel contact.
-                    // placeholder.
+                        .put_channel_locally(&channel)
+                    {
+                        warn!("Failed to cache joined channel {channel_id}: {error}");
+                        self.contact_sync_needed.set(true);
+                    }
                 }
-
                 if !info.members().is_empty() {
-                    let _ = self.repository
+                    if let Err(error) = self.repository
                         .borrow_mut()
-                        .put_channel_members(&channel_id, info.members());
+                        .put_channel_members(&channel_id, info.members())
+                    {
+                        warn!("Failed to cache members for joined channel {channel_id}: {error}");
+                        self.contact_sync_needed.set(true);
+                    }
                 }
 
-                self.channel_listener
-                    .on_joined_channel(&channel.into());
+                // Step 3: Notify listeners.
+                self.channel_listener.on_joined_channel(&channel.into());
             }
             notification::Body::ChannelLeave => {
                 trace!("Channel {} left", channel_id);
 
-                let _ = self.repository
+                // Step 2: Remove the local channel.
+                if let Err(error) = self.repository
                     .borrow_mut()
-                    .remove_channel_locally(&channel_id);
-                // TODO: invalidate channel members cache for this channel
-                self.channel_listener
-                    .on_left_channel(&channel.into());
+                    .remove_channel_locally(&channel_id)
+                {
+                    warn!("Failed to remove left channel {channel_id} locally: {error}");
+                    self.contact_sync_needed.set(true);
+                }
+
+                // Step 3: Notify listeners.
+                self.channel_listener.on_left_channel(&channel.into());
             }
             notification::Body::ChannelOwnershipTransfer(new_owner_id) => {
                 trace!("Channel {} ownership transfer to {}", channel_id, new_owner_id);
 
-                let _ = channel.try_load_members();
+                // Step 2: Refresh the channel if its member snapshot is stale.
+                if let Err(error) = channel.try_load_members() {
+                    warn!("Failed to load members for channel {channel_id}: {error}");
+                    return Ok(());
+                }
                 let old_owner_id = *channel.owner();
-
                 let old_owner = channel.member(channel.owner());
                 let new_owner = channel.member(new_owner_id);
 
                 if old_owner.is_none() || new_owner.is_none() {
-                    warn!("Looks like channel {} is outdated, try to refresh", channel_id);
-                    let _ = self.refresh_channel(&channel).await?;
+                    warn!("Channel {channel_id} ownership snapshot is stale, refreshing");
+                    match self.refresh_channel(&channel).await {
+                        Ok(refreshed) => channel = refreshed,
+                        Err(error) => {
+                            warn!("Failed to refresh channel {channel_id}: {error}");
+                            self.contact_sync_needed.set(true);
+                            return Ok(());
+                        }
+                    }
                 } else {
                     let result = self.repository
                         .borrow_mut()
                         .update_channel_ownership(&channel_id, &old_owner_id, new_owner_id);
-
-                    if let Err(_) = result {
-                        warn!("Update channel ownership failed, looks like channel {} is outdated, try to refresh", channel_id);
-                        let _ = self.refresh_channel(&channel).await?;
-                        return Ok(());
+                    if let Err(error) = result {
+                        warn!("Failed to update ownership for channel {channel_id}: {error}");
+                        match self.refresh_channel(&channel).await {
+                            Ok(refreshed) => channel = refreshed,
+                            Err(error) => {
+                                warn!("Failed to refresh channel {channel_id}: {error}");
+                                self.contact_sync_needed.set(true);
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        let mut updated = channel
+                            .edit_channel()
+                            .set_owner(*new_owner_id)
+                            .build();
+                        if let Err(error) = self.repository
+                            .borrow_mut()
+                            .put_channel_locally(&updated)
+                        {
+                            warn!("Failed to cache ownership for channel {channel_id}: {error}");
+                            self.contact_sync_needed.set(true);
+                        }
+                        updated.invalidate_members();
+                        channel = updated;
                     }
-
-                    let mut updated = channel
-                        .edit_channel()
-                        .set_owner(*new_owner_id)
-                        .build();
-
-                    let _ = self.repository.borrow_mut()
-                        .put_channel_locally(&updated);
-
-                    updated.invalidate_members();
-                    // TODO: invalidate cache contact.
                 }
 
-                self.channel_listener
-                    .on_channel_ownership_transferred(
-                        &channel.into(),
-                        &old_owner_id,
-                        &new_owner_id
-                    );
+                // Step 3: Notify listeners.
+                self.channel_listener.on_channel_ownership_transferred(
+                    &channel.into(),
+                    &old_owner_id,
+                    &new_owner_id,
+                );
             }
             notification::Body::ChannelSessionKeyRotate(encrypted_key) => {
                 trace!("Channel {} session key rotated", channel_id);
 
+                // Step 2: Decrypt and install the rotated session key.
                 let Some(context) = self.session_context_for(&channel_id) else {
-                    warn!("Channel session key is missing");
+                    warn!("Channel {channel_id} session key is missing, ignored");
                     return Ok(());
                 };
                 let key = match context.decrypt_into(&notification.source(), encrypted_key) {
                     Ok(key) => key,
                     Err(error) => {
-                        warn!("Decrypting rotated channel session key failed: {error}");
+                        warn!("Failed to decrypt rotated session key for {channel_id}: {error}");
                         return Ok(());
                     }
                 };
-
                 let session = match CryptoIdentity::try_from(key.as_slice()) {
                     Ok(session) => session,
                     Err(error) => {
-                        warn!("Invalid rotated channel session key: {error}");
+                        warn!("Invalid rotated session key for {channel_id}: {error}");
                         return Ok(());
                     }
                 };
-
                 let updated = channel
                     .edit_channel()
                     .set_session_key(key)
                     .build();
-
                 self.session_contexts
                     .lock()
                     .unwrap()
                     .insert(channel_id, self.session_context(channel_id, session, true));
-
-                let _ = self.repository
+                if let Err(error) = self.repository
                     .borrow_mut()
-                    .put_channel_locally(&updated);
+                    .put_channel_locally(&updated)
+                {
+                    warn!("Failed to cache rotated session for {channel_id}: {error}");
+                    self.contact_sync_needed.set(true);
+                }
 
-                // TODO: invalidate contact cache.
+                // Step 3: Notify listeners.
                 self.channel_listener
                     .on_channel_session_key_rotated(&updated.into());
             }
-
             notification::Body::ChannelInfoUpdate(changes) => {
                 trace!("Channel {} info updated: {}", channel_id, changes);
+                if changes.is_empty() {
+                    warn!("Received an empty channel info update for {channel_id}, ignored");
+                    return Ok(());
+                }
 
+                // Step 2: Patch and commit the channel metadata.
                 let updated = channel
                     .edit_channel()
                     .patch(changes)
                     .build();
-
-                self.repository
+                if let Err(error) = self.repository
                     .borrow_mut()
-                    .put_channel_locally(&updated)?;
+                    .put_channel_locally(&updated)
+                {
+                    warn!("Failed to cache updated channel {channel_id}: {error}");
+                    self.contact_sync_needed.set(true);
+                    return Ok(());
+                }
 
-                // invalidate cached channel.
-                self.channel_listener
-                    .on_channel_updated(&updated.into());
+                // Step 3: Notify listeners.
+                self.channel_listener.on_channel_updated(&updated.into());
             }
             notification::Body::ChannelMembersRoleUpdate(update) => {
                 trace!("Channel {} members role updated: {} - {:?}",
-                    channel_id,
+                    channel_id, update.role(), update.member_ids());
+
+                // Step 2: Apply and reload the affected members.
+                let members = match self.apply_channel_member_role(
+                    &channel_id,
+                    &mut channel,
+                    update.member_ids(),
                     update.role(),
-                    update.member_ids()
-                );
+                ) {
+                    Ok(members) => members,
+                    Err(error) => {
+                        warn!("Failed to apply role update for channel {channel_id}: {error}");
+                        return Ok(());
+                    }
+                };
 
-                self.repository
-                    .borrow_mut()
-                    .update_channel_members_role(&channel_id, update.member_ids(), update.role() as i32)
-                    .map_err(|e| DBError::new(
-                        &format!("Persist channel member role error: {e}")))?;
-
-                channel.invalidate_members();
-
-                let members = self.repository
-                    .borrow_mut()
-                    .load_channel_members(&channel_id, update.member_ids())
-                    .map_err(|e| DBError::new(
-                        &format!("Load channel members error: {e}")))?
-                    .into_iter()
-                    .map(|member| Box::new(member) as ChannelMember)
-                    .collect::<Vec<_>>();
-
+                // Step 3: Notify listeners.
                 self.channel_listener
                     .on_channel_members_role_changed(&channel.into(), &members);
             }
             notification::Body::ChannelMembersBan(ids) => {
                 trace!("Channel {} members banned: {:?}", channel_id, ids);
 
-                self.repository
-                    .borrow_mut()
-                    .update_channel_members_role(&channel_id, ids.as_slice(), Role::Banned as i32)
-                    .map_err(|e| DBError::new(
-                        &format!("Persist channel member role error: {e}")))?;
-
-                channel.invalidate_members();
-
-                let members = self.repository
-                    .borrow_mut()
-                    .load_channel_members(&channel_id, ids.as_slice())
-                    .map_err(|e| DBError::new(
-                        &format!("Load channel members error: {e}")))?
-                    .into_iter()
-                    .map(|member| Box::new(member) as ChannelMember)
-                    .collect::<Vec<_>>();
-
+                let members = match self.apply_channel_member_role(
+                    &channel_id,
+                    &mut channel,
+                    ids.as_slice(),
+                    Role::Banned,
+                ) {
+                    Ok(members) => members,
+                    Err(error) => {
+                        warn!("Failed to apply ban for channel {channel_id}: {error}");
+                        return Ok(());
+                    }
+                };
                 self.channel_listener
                     .on_channel_members_banned(&channel.into(), &members);
             }
             notification::Body::ChannelMembersUnban(ids) => {
                 trace!("Channel {} members unbanned: {:?}", channel_id, ids);
 
-                self.repository
-                .borrow_mut()
-                    .update_channel_members_role(&channel_id, ids.as_slice(), Role::Member as i32)
-                    .map_err(|e| DBError::new(
-                        &format!("Persist channel member role error: {e}")))?;
-
-                channel.invalidate_members();
-
-                let members = self.repository
-                    .borrow_mut()
-                    .load_channel_members(&channel_id, ids.as_slice())
-                    .map_err(|e| DBError::new(
-                        &format!("Load channel members error: {e}")))?
-                    .into_iter()
-                    .map(|member| Box::new(member) as ChannelMember)
-                    .collect::<Vec<_>>();
-
-                self.channel_listener
-                    .on_channel_members_unbanned(&channel.into(), &members);
-                return Ok(());
-            }
-            notification::Body::ChannelMembersRemove(ids) => {
-                let mut channel = match self.get_channel(&channel_id) {
-                    Some(channel) => channel,
-                    None => {
-                        warn!("Failed to get channel snapshot");
+                let members = match self.apply_channel_member_role(
+                    &channel_id,
+                    &mut channel,
+                    ids.as_slice(),
+                    Role::Member,
+                ) {
+                    Ok(members) => members,
+                    Err(error) => {
+                        warn!("Failed to apply unban for channel {channel_id}: {error}");
                         return Ok(());
                     }
                 };
+                self.channel_listener
+                    .on_channel_members_unbanned(&channel.into(), &members);
+            }
+            notification::Body::ChannelMembersRemove(ids) => {
+                trace!("Channel {} members removed: {:?}", channel_id, ids);
+
+                // Step 2: Remove members from the local snapshot.
+                let Some(mut channel) = self.get_channel(&channel_id) else {
+                    warn!("Channel {channel_id} is missing while removing members, ignored");
+                    return Ok(());
+                };
                 let removed = channel.remove_members(ids);
-                self.put_channel(&channel)?;
+                if let Err(error) = self.put_channel(&channel) {
+                    warn!("Failed to cache removed members for {channel_id}: {error}");
+                    self.contact_sync_needed.set(true);
+                }
+
+                // Step 3: Notify listeners.
                 self.channel_listener
                     .on_channel_members_removed(&channel.into(), &removed);
             }
             notification::Body::ChannelMemberJoin(member) => {
-                trace!("Channel {} members joined: {:?}", channel_id, member);
-                self.repository.borrow_mut()
-                    .put_channel_members(channel.id(), slice::from_ref(member))
-                    .map_err(|e| DBError::new(
-                        &format!("Persisting channel members error: {e}")))?;
+                trace!("Channel {} member joined: {:?}", channel_id, member);
 
+                // Step 2: Cache the new member.
+                if let Err(error) = self.repository
+                    .borrow_mut()
+                    .put_channel_members(channel.id(), slice::from_ref(member))
+                {
+                    warn!("Failed to cache joined member for channel {channel_id}: {error}");
+                    self.contact_sync_needed.set(true);
+                    return Ok(());
+                }
                 channel.invalidate_members();
-                self.channel_listener
-                    .on_channel_member_joined(&channel.into(), &(Box::new(member.clone()) as ChannelMember));
+
+                // Step 3: Notify listeners.
+                self.channel_listener.on_channel_member_joined(
+                    &channel.into(),
+                    &(Box::new(member.clone()) as ChannelMember),
+                );
             }
             notification::Body::ChannelMemberLeave(id) => {
                 trace!("Channel {} member left: {:?}", channel_id, id);
 
-                let result = self.repository.borrow_mut()
-                    .load_channel_member(&channel_id, id)
-                    .map_err(|e| DBError::new(
-                        &format!("Loading channel member error: {e}"))
-                    );
-
-                let member = match result {
+                // Step 2: Look up and remove the member locally.
+                let lookup = self.repository
+                    .borrow_mut()
+                    .load_channel_member(&channel_id, id);
+                let member = match lookup {
                     Ok(Some(member)) => {
-                        self.repository.borrow_mut()
+                        if let Err(error) = self.repository
+                            .borrow_mut()
                             .remove_channel_members(&channel_id, &[*member.id()])
-                            .map_err(|e| DBError::new(
-                                &format!("Removing channel member error: {e}"))
-                            )?;
+                        {
+                            warn!("Failed to remove member from channel {channel_id}: {error}");
+                            self.contact_sync_needed.set(true);
+                        }
                         member
                     }
-                    _ => PhotonChannelMember::new(*id, Role::Member, 0)
+                    Ok(None) => {
+                        warn!("Member {id} is missing from channel {channel_id}, using fallback");
+                        PhotonChannelMember::new(*id, Role::Member, 0)
+                    }
+                    Err(error) => {
+                        warn!("Failed to load member {id} from channel {channel_id}: {error}");
+                        PhotonChannelMember::new(*id, Role::Member, 0)
+                    }
                 };
-
                 channel.invalidate_members();
-                self.channel_listener
-                    .on_channel_member_left(&channel.into(), &(Box::new(member) as ChannelMember));
+
+                // Step 3: Notify listeners.
+                self.channel_listener.on_channel_member_left(
+                    &channel.into(),
+                    &(Box::new(member) as ChannelMember),
+                );
             }
             body => warn!("Unsupported channel notification: {body:?}"),
         }
 
         Ok(())
+    }
+
+    fn apply_channel_member_role(
+        &self,
+        channel_id: &Id,
+        channel: &mut PhotonChannel,
+        ids: &[Id],
+        role: Role,
+    ) -> Result<Vec<ChannelMember>> {
+        self.repository
+            .borrow_mut()
+            .update_channel_members_role(channel_id, ids, role as i32)
+            .map_err(|error| DBError::new(
+                &format!("Persist channel member role error: {error}")))?;
+        channel.invalidate_members();
+
+        let members = self.repository
+            .borrow_mut()
+            .load_channel_members(channel_id, ids)
+            .map_err(|error| DBError::new(
+                &format!("Load channel members error: {error}")))?
+            .into_iter()
+            .map(|member| Box::new(member) as ChannelMember)
+            .collect();
+        Ok(members)
     }
 
     async fn remove_contacts_internal(&self, contact_ids: &[Id]) -> Result<()>{
@@ -1104,147 +1197,167 @@ impl RpcServer {
     }
 
     async fn process_incoming_handshake(&self, message: &PhotonMessage, from: &Id) {
-        let Ok(mut hs) = Handshake::parse(&message.payload_bytes) else {
-            warn!("Parsing handshake message failed, ignored.");
-            return;
+        // Step 1: Decode the handshake payload.
+        let mut handshake = match Handshake::parse(&message.payload_bytes) {
+            Ok(handshake) => handshake,
+            Err(error) => {
+                warn!("Parsing handshake message from {from} failed: {error}");
+                return;
+            }
         };
-        hs.set_from(*from);
+        handshake.set_from(*from);
 
-        match hs.body() {
+        match handshake.body() {
             handshake::Body::FriendRequest(hello) => {
                 trace!("Received a friend request from {from}");
 
+                // Step 2: Validate the contact state for this sender.
                 if let Some(contact) = self.get_contact(from).await {
                     if contact.is_blocked() {
                         warn!("Received friend request from blocked user {from}, ignored");
                         return;
                     }
                     if contact.contact_type() == ContactType::Friend {
-                        debug!("Received friend request from existing friend {from}, ignored");
+                        warn!("Received friend request from existing friend {from}, ignored");
                         return;
                     }
                     if contact.contact_type() == ContactType::Channel {
-                        debug!("INTERNAL ERROR!!! Received friend request from channel {from}, ignored");
+                        warn!("Received friend request from channel {from}, ignored");
                         return;
                     }
                 }
 
-                // replace existing friend request with the new one
-                let fr = PhotonFriendRequest::received(
+                // Step 3: Build the incoming friend request.
+                let request = PhotonFriendRequest::received(
                     *from,
                     *from,
                     hello.clone(),
-                    hs.timestamp(),
+                    handshake.timestamp(),
                     boson_api::as_ms!(SystemTime::now()) as i64,
                 );
-                let _ = self.put_friend_request(&fr)
-                    .map_err(|error| warn!("Cache friend request failed: {error}"));
 
-                self.repository
-                    .borrow_mut()
-                    .put_friend_request(&fr)
-                    .map_err(|error| warn!("Failed to put friend request: {error}"));
+                // Step 4: Commit the request locally before publishing the event.
+                if let Err(error) = self.put_friend_request(&request) {
+                    warn!("Failed to cache friend request from {from}: {error}");
+                    return;
+                }
 
+                // Step 5: Notify listeners after the request was committed.
                 self.friend_request_listener.on_friend_request(
-                    &fr.user_id(),
-                    hello.as_deref()
+                    &request.user_id(),
+                    hello.as_deref(),
                 );
             }
             handshake::Body::FriendRequestAccept(session_key) => {
                 trace!("Received friend request acceptance from {from}");
 
-                let fr = self.repository
+                // Step 2: Load the matching pending request.
+                let mut request = match self.repository
                     .borrow_mut()
                     .load_friend_request(from)
-                    .map_err(|error| warn!("Failed to load friend request: {error}"))
-                    .unwrap_or_default();
-
-                let Some(mut fr) = fr else {
-                    warn!("No matched pending friend request found from {from}, ignored");
-                    return;
+                {
+                    Ok(Some(request)) => request,
+                    Ok(None) => {
+                        warn!("No matched pending friend request found from {from}, ignored");
+                        return;
+                    }
+                    Err(error) => {
+                        warn!("Failed to load friend request from {from}: {error}");
+                        return;
+                    }
                 };
+
+                // Step 3: Validate the request, key and contact state.
                 let accept_tm = PhotonFriendRequest::not_in_the_future(
-                    hs.timestamp(),
+                    handshake.timestamp(),
                     boson_api::as_ms!(SystemTime::now()) as i64,
                 );
-                if fr.is_expired_ms(accept_tm) {
-                    warn!("Received a friend request acceptance from {from} against an expired request, ignored");
+                if request.is_expired_ms(accept_tm) {
+                    warn!("Received friend request acceptance from {from} for an expired request, ignored");
                     return;
                 }
                 if session_key.len() != signature::PrivateKey::BYTES {
-                    warn!("Received a friend request acceptance with invalid key length from {from}, ignored");
+                    warn!("Received friend request acceptance from {from} with invalid key length, ignored");
                     return;
                 }
 
-                if let Some(contact) = self.get_contact(from).await {
+                let already_friend = if let Some(contact) = self.get_contact(from).await {
                     if contact.contact_type() == ContactType::Channel {
-                        warn!("INTERNAL ERROR!!! Received a friend request acceptance from a channel {from}, ignored");
+                        warn!("Received friend request acceptance from channel {from}, ignored");
                         return;
                     }
                     if contact.is_blocked() {
-                        warn!("Received a friend request acceptance from a blocked user {from}, ignored");
+                        warn!("Received friend request acceptance from blocked user {from}, ignored");
                         return;
                     }
+                    contact.contact_type() == ContactType::Friend
+                } else {
+                    false
+                };
 
-                    fr.accept(accept_tm);
-                    trace!("Update friend request status to accepted: {fr:?}");
-
-                    if contact.contact_type() == ContactType::Friend {
-                        // Another device of this user got here first and the new friend has already
-						// been synced to this one; only the request record is left to update.
-                        trace!("{from} is already a friend, only updating the request record");
-
-                        let _ = self.repository
-                            .borrow_mut()
-                            .put_friend_request(&fr);
-
-                        return;
+                // Step 4: If another device already synchronized the friend,
+                // only update the request record.
+                if already_friend {
+                    request.accept(accept_tm);
+                    if let Err(error) = self.put_friend_request(&request) {
+                        warn!("Failed to cache accepted friend request from {from}: {error}");
+                        self.contact_sync_needed.set(true);
                     }
-                };
+                    trace!("{from} is already a friend, only updating the request record");
+                    return;
+                }
 
-                let result = self.repository
-                    .borrow_mut()
-                    .put_friend_request(&fr);
-
-                if let Err(e) = result {
-                    warn!("Failed to update friend request status: {e}");
-                };
-
-                let encrypted_sk = self.self_context
+                // Step 5: Prepare the encrypted session key before syncing the friend.
+                let encrypted_session_key = match self.self_context
                     .borrow_mut()
                     .encrypt_into(&session_key)
-                    .unwrap();
-
-                // All user devices receive the 'accept' notification.
-                // Since we are lacking a leader-election mechanism between devices, all devices attempt
-                // to add the new contact upon receiving the 'accept' notification.
-                // The contact synchronization service handles concurrency by ensuring only
-                // the first received update is applied and synchronized to all devices.
-
-                let result = self.add_friend_internal(*from, encrypted_sk, None).await;
-                match result {
-                    Ok(_) => {
-                        trace!("Synced new friend {from} cross devices");
-                        match CryptoIdentity::try_from(session_key.as_slice()) {
-                            Ok(session_identity) => {
-                                self.session_contexts.lock().unwrap().insert(
-                                    *from,
-                                    self.session_context(*from, session_identity, false),
-                                );
-                            }
-                            Err(error) => warn!("Invalid friend session key from {from}: {error}"),
-                        }
+                {
+                    Ok(key) => key,
+                    Err(error) => {
+                        warn!("Failed to encrypt accepted friend session key for {from}: {error}");
+                        self.contact_sync_needed.set(true);
+                        return;
                     }
-                    Err(error) => warn!("Failed to sync new friend {} cross devices: {error}", from),
+                };
+
+                // Step 6: Install the active session so the contact cache can
+                // persist its session key while the friend is added.
+                match CryptoIdentity::try_from(session_key.as_slice()) {
+                    Ok(session_identity) => {
+                        self.session_contexts.lock().unwrap().insert(
+                            *from,
+                            self.session_context(*from, session_identity, false),
+                        );
+                    }
+                    Err(error) => {
+                        warn!("Invalid friend session key from {from}: {error}");
+                        self.contact_sync_needed.set(true);
+                    }
                 }
-                fr.accept(accept_tm);
-                let _ = self.put_friend_request(&fr);
+                if let Err(error) = self
+                    .add_friend_internal(*from, encrypted_session_key, None)
+                    .await
+                {
+                    warn!("Failed to sync new friend {from} cross devices: {error}");
+                    self.session_contexts.lock().unwrap().remove(from);
+                    self.contact_sync_needed.set(true);
+                } else {
+                    trace!("Synced new friend {from} cross devices");
+                }
+
+                // Step 7: Commit the accepted request before notifying listeners.
+                request.accept(accept_tm);
+                if let Err(error) = self.put_friend_request(&request) {
+                    warn!("Failed to cache accepted friend request from {from}: {error}");
+                    self.contact_sync_needed.set(true);
+                }
                 self.friend_request_listener.on_friend_request_accepted(from);
             }
         }
     }
 
     async fn process_outgoing_handshake(&self, message: PhotonMessage, from: &Id) {
+        // Step 1: Ignore handshakes echoed from this device.
         if message.is_originated(self.device_id()) {
             trace!(
                 "The handshake message {} to {} is originated from self, ignored.",
@@ -1254,65 +1367,83 @@ impl RpcServer {
             return;
         }
 
-        let Ok(hs) = Handshake::parse(&message.payload_bytes) else {
-            warn!("Parsing handshake failed {}, ignored", from);
-            return;
+        // Step 2: Decode the handshake payload.
+        let handshake = match Handshake::parse(&message.payload_bytes) {
+            Ok(handshake) => handshake,
+            Err(error) => {
+                warn!("Parsing outgoing handshake from {from} failed: {error}");
+                return;
+            }
         };
-        match hs.body() {
+
+        match handshake.body() {
             handshake::Body::FriendRequest(hello) => {
                 trace!(
                     "Friend request sent to {} from device: {}",
                     message.recipient(),
                     from
                 );
-                let fr = PhotonFriendRequest::received(
+
+                // Step 3: Cache the outgoing request. The originating device
+                // already emitted the user-level event.
+                let request = PhotonFriendRequest::received(
                     *message.recipient(),
                     *self.user_identity.id(),
                     hello.clone(),
-                    hs.timestamp(),
-                    boson_api::as_ms!(SystemTime::now()) as i64
+                    handshake.timestamp(),
+                    boson_api::as_ms!(SystemTime::now()) as i64,
                 );
-                _ = self.repository
-                    .borrow_mut()
-                    .put_friend_request(&fr)
-                    .map_err(|e| warn!("Failed to put friend request to database: {e}"));
+                if let Err(error) = self.put_friend_request(&request) {
+                    warn!("Failed to cache outgoing friend request: {error}");
+                }
             }
-            handshake::Body::FriendRequestAccept(_) => {
+            handshake::Body::FriendRequestAccept(session_key) => {
                 trace!(
-                    "Aceceptance for friend request from {} from device: {}",
+                    "Acceptance for friend request from {} from device: {}",
                     message.recipient(),
                     from
                 );
 
-                let fr = self.repository
-                        .borrow_mut()
-                        .load_friend_request(&message.recipient())
-                        .map_err(|e| warn!("Failed to load friend request from database: {e}"))
-                        .unwrap_or_default();
-
-                let Some(mut fr) = fr else {
-                    warn!("No matched pending friend request found for {from}, ignored");
-                    return;
+                // Step 3: Load the matching incoming request.
+                let mut request = match self.repository
+                    .borrow_mut()
+                    .load_friend_request(&message.recipient())
+                {
+                    Ok(Some(request)) => request,
+                    Ok(None) => {
+                        warn!("No matched pending friend request found for {from}, ignored");
+                        return;
+                    }
+                    Err(error) => {
+                        warn!("Failed to load friend request from database: {error}");
+                        return;
+                    }
                 };
-                if fr.is_outgoing() {
+
+                // Step 4: Validate the request and key state.
+                if request.is_outgoing() {
                     warn!("Friend request from {from} is an outgoing request, ignored");
                     return;
                 }
-                if fr.is_accepted() {
+                if request.is_accepted() {
                     warn!("Friend request from {from} is already accepted, ignored");
                     return;
                 }
+                if session_key.len() != signature::PrivateKey::BYTES {
+                    warn!("Outgoing friend request acceptance from {from} has invalid key length, ignored");
+                    return;
+                }
 
+                // Step 5: Commit the accepted request locally. The friend contact
+                // itself is synchronized by ContactSync.
                 let accept_tm = PhotonFriendRequest::not_in_the_future(
-                    hs.timestamp(),
-                    boson_api::as_ms!(SystemTime::now()) as i64
+                    handshake.timestamp(),
+                    boson_api::as_ms!(SystemTime::now()) as i64,
                 );
-                fr.accept(accept_tm);
-
-                _ = self.repository
-                    .borrow_mut()
-                    .put_friend_request(&fr)
-                    .map_err(|e| warn!("Failed to put friend request to database: {e}"));
+                request.accept(accept_tm);
+                if let Err(error) = self.put_friend_request(&request) {
+                    warn!("Failed to cache accepted outgoing friend request: {error}");
+                }
             }
         }
     }
@@ -1417,15 +1548,7 @@ impl RpcServer {
         self.message_listener.on_sent(&(Box::new(message) as Message));
     }
 
-    pub(super) fn message_id(device_id: &Id, timestamp: i64) -> Result<Id> {
-        let mut digest = Sha256::new();
-        digest.update(device_id.as_bytes());
-        digest.update(timestamp.to_be_bytes());
 
-        let hash = digest.finalize();
-        Id::try_from_bytes(hash.as_slice())
-            .map_err(|error| EncodingError::new(error.to_string()).into())
-    }
 
     pub(super) fn notify_connection(&self, callback: impl Fn(&dyn ConnectionListener)) {
         callback(self.connection_listener.as_ref());

@@ -508,8 +508,8 @@ mod lifecycle {
         assert!(client.remove_conversation(&user_id).await.is_err());
         assert!(client.remove_conversations(&[user_id]).await.is_err());
 
-        assert!(client.get_messages(&user_id, None, 10, 0).await.is_err());
-        assert!(client.get_messages_in_range(&user_id, 0, 1).await.is_err());
+        assert!(client.get_messages_until(user_id, None, 10, 0).await.is_err());
+        assert!(client.get_messages_in_range(user_id, SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH + Duration::from_millis(1)).await.is_err());
         assert!(client.remove_message(1).await.is_err());
         assert!(client.remove_messages(&[1, 2]).await.is_err());
         assert!(client.remove_messages_by_conversation(&user_id).await.is_err());
@@ -1068,15 +1068,19 @@ mod messages {
         let conversation_id = Id::from(KeyPair::random().public_key());
 
         let error = client
-            .get_messages(&conversation_id, None, 10, 0)
+            .get_messages_until(conversation_id, None, 10, 0)
             .await
             .err()
             .unwrap()
             .to_string();
-        assert_eq!(error, "get_messages");
+        assert_eq!(error, "get_messages_until");
 
         let error = client
-            .get_messages_in_range(&conversation_id, 0, 1)
+            .get_messages_in_range(
+                conversation_id,
+                SystemTime::UNIX_EPOCH,
+                SystemTime::UNIX_EPOCH + Duration::from_millis(1),
+            )
             .await
             .err()
             .unwrap()

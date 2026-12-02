@@ -74,10 +74,6 @@ impl Handshake {
         &self.body
     }
 
-    pub(crate) fn from(&self) -> Option<&Id> {
-        self.from.as_ref()
-    }
-
     #[allow(unused)]
     pub(crate) fn set_from(&mut self, from: Id) {
         self.from = Some(from);

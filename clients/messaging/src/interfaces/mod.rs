@@ -21,5 +21,5 @@
 mod message_originated;
 
 pub(crate) use {
-    message_originated::{MessageOriginated, generate_id},
+    message_originated::MessageOriginated,
 };

@@ -19,41 +19,27 @@
 // SOFTWARE.
 
 use sha2::{Digest, Sha256};
-use boson_api::Id;
+use boson_api::{Id, Result};
+use crate::errors::EncodingError;
 
 pub trait MessageOriginated {
     fn id(&self) -> &Id;
 
     fn timestamp(&self) -> i64;
 
-    fn is_originated(&self, device_id:&Id) -> bool {
-        let timestamp = self.timestamp();
-        match Self::try_generate_id(device_id, timestamp) {
-            Some(id) => id == *self.id(),
-            None => false,
+    fn is_originated(&self, device_id: &Id) -> bool {
+        match Self::message_id(device_id, self.timestamp()) {
+            Ok(id) => id == *self.id(),
+            Err(_) => false,
         }
     }
 
-    fn try_generate_id(device_id: &Id, timestamp: i64) -> Option<Id> {
+    fn message_id(device_id: &Id, timestamp: i64) -> Result<Id> {
         let mut sha = Sha256::new();
         sha.update(device_id.as_bytes());
-        sha.update(&timestamp.to_le_bytes());
-        let bytes = sha.finalize().to_vec();
-
-        Id::try_from_bytes(&bytes).ok()
+        sha.update(timestamp.to_be_bytes());
+        let bytes = sha.finalize();
+        Id::try_from_bytes(bytes.as_slice())
+            .map_err(|error| EncodingError::new(error.to_string()).into())
     }
-
-    fn generate_id(device_id: &Id, timestamp: i64) -> Id {
-        Self::try_generate_id(device_id, timestamp)
-            .expect("Failed to generate ID")
-    }
-}
-
-pub(crate) fn generate_id(device_id: &Id, timestamp: i64) -> Id {
-    let mut sha = Sha256::new();
-    sha.update(device_id.as_bytes());
-    sha.update(&timestamp.to_le_bytes());
-    let bytes = sha.finalize().to_vec();
-
-    Id::try_from_bytes(&bytes).unwrap()
 }

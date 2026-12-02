@@ -21,6 +21,7 @@
 use std::{
     path::Path,
     future::Future,
+    time::SystemTime,
 };
 
 use boson_api::{
@@ -100,22 +101,22 @@ pub trait MessagingClient {
     /// Removes multiple conversations and all their associated messages.
     fn remove_conversations(&self, ids: &[Id]) -> impl Future<Output = Result<()>>;
 
-    /// Retrieves a list of messages for a specific conversation with pagination support.
-    fn get_messages(
+    /// Retrieves a list of messages up to the inclusive `until` timestamp.
+    async fn get_messages_until(
         &self,
-        conversation_id: &Id,
-        until: Option<i64>,
-        limit: usize,
+        conversation_id: Id,
+        until: Option<SystemTime>,
+        limit: i32,
         offset: usize,
-    ) -> impl Future<Output = Result<Vec<Message>>>;
+    ) -> Result<Vec<Message>>;
 
-    /// Retrieves a list of messages for a specific conversation within a time range.
-    fn get_messages_in_range(
+    /// Retrieves messages with a timestamp in `begin..end`.
+    async fn get_messages_in_range(
         &self,
-        conversation_id: &Id,
-        begin: i64,
-        end: i64,
-    ) -> impl Future<Output = Result<Vec<Message>>>;
+        conversation_id: Id,
+        begin: SystemTime,
+        end: SystemTime,
+    ) -> Result<Vec<Message>>;
 
     /// Removes a specific message by its internal identifier.
     fn remove_message(

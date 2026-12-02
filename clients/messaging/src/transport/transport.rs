@@ -37,12 +37,12 @@ use crate::{
         EncodingError,
     },
     MessageType,
+    MessageOriginated,
 };
 use crate::internal::{
     PhotonMessage,
     Topic,
 };
-use super::RpcServer;
 
 use super::mqtt::MAX_MESSAGE_SIZE;
 
@@ -68,7 +68,7 @@ pub(super) fn seal_for(
     let created_at = i64::try_from(timestamp)
         .map_err(|_| EncodingError::new("Message timestamp is negative"))?;
     let message = PhotonMessage::outgoing(
-        RpcServer::message_id(device_identity.id(), timestamp)?,
+        PhotonMessage::message_id(device_identity.id(), timestamp)?,
         *recipient,
         MessageType::from_i32(message_type).unwrap(),
         created_at,

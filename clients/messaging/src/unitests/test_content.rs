@@ -36,7 +36,7 @@ fn constructors_match_their_formats() {
 #[test]
 fn serialization_round_trips_and_validates_the_body() {
     let content = PhotonContent::binary_with_headers(headers(), vec![7, 8]);
-    let encoded = content.serialize().unwrap();
+    let encoded = content.serialize();
     let decoded = PhotonContent::parse(&encoded).unwrap();
     assert_eq!(decoded.format(), ContentFormat::Binary);
     assert_eq!(decoded.headers(), content.headers());

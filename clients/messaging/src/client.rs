@@ -22,7 +22,8 @@ use std::{
     cell::Cell,
     path::Path,
     sync::Arc,
-    sync::atomic::{AtomicBool,Ordering}
+    sync::atomic::{AtomicBool,Ordering},
+    time::SystemTime,
 };
 
 use boson_api::{
@@ -424,28 +425,28 @@ impl Client {
 // ---------------------------------------------------------------------------
 
 impl Client {
-    /// Reads a page of history, newest first, ending at `until` when given.
-    pub async fn get_messages(
+    /// Reads a page of history up to the inclusive `until` timestamp.
+    pub async fn get_messages_until(
         &self,
-        conversation_id: &Id,
-        until: Option<i64>,
-        limit: usize,
+        conversation_id: Id,
+        until: Option<SystemTime>,
+        limit: i32,
         offset: usize,
     ) -> Result<Vec<Message>> {
         self.verticle_client()?
-            .get_messages(*conversation_id, until, limit, offset)
+            .get_messages_until(conversation_id, until, limit, offset)
             .await
     }
 
-    /// Reads every message with a timestamp in `begin..=end`.
+    /// Reads every message with a timestamp in `begin..end`.
     pub async fn get_messages_in_range(
         &self,
-        conversation_id: &Id,
-        begin: i64,
-        end: i64,
+        conversation_id: Id,
+        begin: SystemTime,
+        end: SystemTime,
     ) -> Result<Vec<Message>> {
         self.verticle_client()?
-            .get_messages_in_range(*conversation_id, begin, end)
+            .get_messages_in_range(conversation_id, begin, end)
             .await
     }
 
@@ -878,22 +879,22 @@ impl MessagingClient for Client {
         self.remove_conversations(ids).await
     }
 
-    async fn get_messages(
+    async fn get_messages_until(
         &self,
-        conversation_id: &Id,
-        until: Option<i64>,
-        limit: usize,
+        conversation_id: Id,
+        until: Option<SystemTime>,
+        limit: i32,
         offset: usize,
     ) -> Result<Vec<Message>> {
-        self.get_messages(conversation_id, until, limit, offset)
+        self.get_messages_until(conversation_id, until, limit, offset)
             .await
     }
 
     async fn get_messages_in_range(
         &self,
-        conversation_id: &Id,
-        begin: i64,
-        end: i64,
+        conversation_id: Id,
+        begin: SystemTime,
+        end: SystemTime,
     ) -> Result<Vec<Message>> {
         self.get_messages_in_range(conversation_id, begin, end)
             .await
