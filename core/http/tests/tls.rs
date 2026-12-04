@@ -136,7 +136,7 @@ fn is_rejection(result: Result<ServerCertVerified, Error>) -> bool {
 #[test]
 fn current_binding_by_the_expected_identity_is_trusted() {
     let identity = IdentityKey::random();
-    let cert = ecdsa_cert(|spki| vec![current_binding(&identity, spki), legacy_binding(&identity, spki)]);
+    let cert = ecdsa_cert(|spki| vec![current_binding(&identity, spki)]);
     let (manager, default) = verifier(&id_of(&identity));
     assert!(verify(&manager, &cert).is_ok());
     assert!(!default.0.load(Ordering::SeqCst), "a self-signed certificate is not delegated");
@@ -161,14 +161,16 @@ fn binding_over_another_key_is_rejected() {
 }
 
 #[test]
-fn first_form_counts_only_without_a_current_one() {
+fn legacy_binding_is_ignored() {
     let identity = IdentityKey::random();
     let (manager, _) = verifier(&id_of(&identity));
 
     let legacy_only = ecdsa_cert(|spki| vec![legacy_binding(&identity, spki)]);
-    assert!(verify(&manager, &legacy_only).is_ok());
+    assert!(is_rejection(verify(&manager, &legacy_only)));
 
-    // A current binding that fails is not rescued by a valid first-form one.
+    let dual = ecdsa_cert(|spki| vec![legacy_binding(&identity, spki), current_binding(&identity, spki)]);
+    assert!(verify(&manager, &dual).is_ok());
+
     let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap().subject_public_key_info();
     let mixed = ecdsa_cert(|spki| vec![legacy_binding(&identity, spki), current_binding(&identity, &other)]);
     assert!(is_rejection(verify(&manager, &mixed)));
@@ -178,7 +180,7 @@ fn first_form_counts_only_without_a_current_one() {
 fn malformed_binding_is_rejected() {
     let identity = IdentityKey::random();
     let (manager, _) = verifier(&id_of(&identity));
-    for uri in ["boson:certbind:1:onlyonefield", "boson:certbind:2:a:b", "boson:ed25519:a:b:c"] {
+    for uri in ["boson:certbind:1:onlyonefield", "boson:certbind:2:a:b"] {
         let cert = ecdsa_cert(|_| vec![uri.to_string()]);
         assert!(is_rejection(verify(&manager, &cert)), "{uri}");
     }
@@ -246,9 +248,15 @@ fn ca_issued_chains_go_to_the_default_verifier() {
 fn binding_uris_parse_as_in_the_java_sdk() {
     assert_eq!(tls::parse_identity_binding("https://example.com/").unwrap(), None);
     let parsed = tls::parse_identity_binding("boson:certbind:1:2g:AQID").unwrap().unwrap();
-    assert_eq!(parsed, IdentityBinding { public_key: vec![97], signature: vec![1, 2, 3], legacy: false }); // Base58 "2g" = 1 * 58 + 39
+    assert_eq!(
+        parsed,
+        IdentityBinding {
+            public_key: vec![97], // Base58 "2g" = 1 * 58 + 39
+            signature: vec![1, 2, 3],
+        }
+    );
     assert_eq!(parsed.signed_message(b"spki"), b"boson:certbind:1spki");
-    assert!(tls::parse_identity_binding("boson:ed25519:2g:AQID").unwrap().unwrap().legacy);
+    assert_eq!(tls::parse_identity_binding("boson:ed25519:2g:AQID").unwrap(), None);
     assert!(tls::parse_identity_binding("boson:certbind:1:2g").is_err());
     assert!(tls::parse_identity_binding("boson:certbind:1:2g?:AQID").is_err());
     assert!(tls::parse_identity_binding("boson:certbind:01:2g:AQID").is_err());

@@ -24,11 +24,10 @@
 //! chain is verified as usual, by the platform's verifier. A self-signed certificate is trusted only
 //! when it proves the expected Boson identity:
 //!
-//! - **Identity binding** (current): a browser-compatible certificate (typically ECDSA P-256) whose
+//! - **Identity binding**: a browser-compatible certificate (typically ECDSA P-256) whose
 //!   `issuerAltName` carries `boson:certbind:1:<base58 public key>:<base64url signature>`, an Ed25519
 //!   signature by the expected identity over `boson:certbind:1` followed by the certificate's
-//!   SubjectPublicKeyInfo. The first form, `boson:ed25519:<public key>:<signature>` over the bare
-//!   SubjectPublicKeyInfo, counts only in a certificate that carries no current one.
+//!   SubjectPublicKeyInfo.
 //! - **Ed25519 certificate** (legacy, no binding): its Common Name must be the expected id in Base58
 //!   and its raw public key the expected key.
 //!
@@ -54,11 +53,10 @@ use x509_parser::{
     prelude::FromDer,
 };
 
-/// What a current identity binding's signature covers ahead of the SubjectPublicKeyInfo.
+/// What an identity binding's signature covers ahead of the SubjectPublicKeyInfo.
 pub const CERT_BINDING_LABEL: &str = "boson:certbind:1";
 
 const CERT_BINDING_NAMESPACE_PREFIX: &str = "boson:certbind:";
-const LEGACY_BINDING_PREFIX: &str = "boson:ed25519:";
 
 // Java's Base64.getUrlDecoder(): the URL-safe alphabet, padding optional.
 const BASE64_URL: GeneralPurpose = GeneralPurpose::new(
@@ -73,39 +71,37 @@ pub struct IdentityBinding {
     pub public_key: Vec<u8>,
     /// Its signature over [`IdentityBinding::signed_message`].
     pub signature: Vec<u8>,
-    /// Whether this is the first form, whose signature covers the bare SubjectPublicKeyInfo.
-    pub legacy: bool,
 }
 
 impl IdentityBinding {
-    /// What the signature covers, for a certificate with this SubjectPublicKeyInfo DER.
+    /// Returns the signed message for the certificate's SubjectPublicKeyInfo DER.
     pub fn signed_message(&self, spki: &[u8]) -> Vec<u8> {
-        if self.legacy { spki.to_vec() } else { cert_binding_message(spki) }
+        cert_binding_message(spki)
     }
 }
 
-/// What a current binding's signature covers: [`CERT_BINDING_LABEL`], then the certificate's
+/// What a binding's signature covers: [`CERT_BINDING_LABEL`], then the certificate's
 /// SubjectPublicKeyInfo DER.
 pub fn cert_binding_message(spki: &[u8]) -> Vec<u8> {
     [CERT_BINDING_LABEL.as_bytes(), spki].concat()
 }
 
-/// Parses a Boson identity binding URI, in either form. `Ok(None)` when `uri` is no binding at all;
+/// Parses a Boson certificate binding URI. `Ok(None)` when `uri` is no binding at all;
 /// an error when it has a binding's prefix but is malformed.
 pub fn parse_identity_binding(uri: &str) -> Result<Option<IdentityBinding>, String> {
-    if uri.starts_with(CERT_BINDING_NAMESPACE_PREFIX) {
-        let fields = boson_string_fields(uri, &format!("{CERT_BINDING_LABEL}:"), 2)
-            .ok_or("Malformed Boson certificate binding URI")?;
-        return decode_binding(fields[0], fields[1], false).map(Some);
-    }
-    let Some(rest) = uri.strip_prefix(LEGACY_BINDING_PREFIX) else {
+    if !uri.starts_with(CERT_BINDING_NAMESPACE_PREFIX) {
         return Ok(None);
-    };
-    let parts: Vec<&str> = rest.split(':').collect();
-    if parts.len() != 2 {
-        return Err("Malformed Boson identity binding URI".into());
     }
-    decode_binding(parts[0], parts[1], true).map(Some)
+    let fields = boson_string_fields(uri, &format!("{CERT_BINDING_LABEL}:"), 2)
+        .ok_or("Malformed Boson certificate binding URI")?;
+    Ok(Some(IdentityBinding {
+        public_key: bs58::decode(fields[0])
+            .into_vec()
+            .map_err(|e| format!("Malformed binding public key: {e}"))?,
+        signature: BASE64_URL
+            .decode(fields[1])
+            .map_err(|e| format!("Malformed binding signature: {e}"))?,
+    }))
 }
 
 // The fields of a Boson string with the given head, as the Java SDK's BosonString.parse reads them:
@@ -120,18 +116,6 @@ fn boson_string_fields<'a>(text: &'a str, head: &str, count: usize) -> Option<Ve
                 })
         });
     valid.then_some(fields)
-}
-
-fn decode_binding(public_key: &str, signature: &str, legacy: bool) -> Result<IdentityBinding, String> {
-    Ok(IdentityBinding {
-        public_key: bs58::decode(public_key)
-            .into_vec()
-            .map_err(|e| format!("Malformed binding public key: {e}"))?,
-        signature: BASE64_URL
-            .decode(signature)
-            .map_err(|e| format!("Malformed binding signature: {e}"))?,
-        legacy,
-    })
 }
 
 /// A rustls certificate verifier that trusts CA-signed chains as the platform does, and a self-signed
@@ -224,10 +208,8 @@ impl HybridTrustManager {
     }
 }
 
-// The certificate's identity binding: a current one wherever it appears; a first-form one only when
-// the certificate carries no current one.
+// The certificate's identity binding, found among its issuerAltName URI entries.
 fn extract_identity_binding(cert: &X509Certificate<'_>) -> Result<Option<IdentityBinding>, Error> {
-    let mut legacy = None;
     for extension in cert.extensions() {
         let ParsedExtension::IssuerAlternativeName(names) = extension.parsed_extension() else {
             continue;
@@ -236,14 +218,12 @@ fn extract_identity_binding(cert: &X509Certificate<'_>) -> Result<Option<Identit
             let GeneralName::URI(uri) = name else {
                 continue;
             };
-            match parse_identity_binding(uri).map_err(|e| rejected(&e))? {
-                Some(binding) if !binding.legacy => return Ok(Some(binding)),
-                Some(binding) if legacy.is_none() => legacy = Some(binding),
-                _ => {}
+            if let Some(binding) = parse_identity_binding(uri).map_err(|e| rejected(&e))? {
+                return Ok(Some(binding));
             }
         }
     }
-    Ok(legacy)
+    Ok(None)
 }
 
 fn rejected(reason: &str) -> Error {
