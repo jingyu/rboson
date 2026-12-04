@@ -19,7 +19,6 @@
 // SOFTWARE.
 
 use std::{
-    collections::HashMap,
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -28,14 +27,8 @@ use futures::{
     FutureExt,
     stream::FuturesUnordered,
 };
-use boson_api::{
-    Id,
-    errors::{Result, StateError},
-};
-use crate::{
-    message::Message,
-    transport::RpcServer,
-};
+use boson_api::errors::Result;
+use crate::transport::RpcServer;
 use super::{
     promise::Promise,
     event::{Event, Body}
@@ -153,14 +146,13 @@ pub(super) fn handle(
                 rpc.remove_friend_requests(&user_ids)
             });
         }
-        Event::ContentMessage(Body(params, promise)) => {
+        Event::ContentMessage(Body((conversation_id, metadata, content, text), promise)) => {
             respond(pending, promise, async move {
-                send_content_message(
-                    &rpc,
-                    params.conversation_id,
-                    params.metadata,
-                    params.content,
-                    params.is_encrypted,
+                rpc.send_content_message(
+                    conversation_id,
+                    metadata,
+                    content,
+                    text,
                 ).await
             });
         }
@@ -267,28 +259,4 @@ pub(super) fn handle(
         }
     }
     stop
-}
-
-async fn send_content_message(
-    engine: &Rc<RpcServer>,
-    recipient: Id,
-    headers: HashMap<String, serde_json::Value>,
-    body: Vec<u8>,
-    text: bool,
-) -> Result<Message> {
-    let mut builder = engine.message(Some(recipient));
-    for (key, value) in headers {
-        let value = value
-            .as_str()
-            .ok_or_else(|| StateError::new(format!("Message header '{key}' is not text")))?;
-        builder = builder.with_header(&key, value);
-    }
-    builder = if text {
-        let content =
-            String::from_utf8(body).map_err(|error| StateError::new(error.to_string()))?;
-        builder.with_text_body(&content)
-    } else {
-        builder.with_binary_body(body)
-    };
-    builder.send().await
 }

@@ -1,4 +1,5 @@
 use std::{
+    rc::Rc,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -11,17 +12,16 @@ use boson_api::{
     CryptoIdentity,
     Identity,
 };
-
-use std::rc::Rc;
-
 use crate::{
-    internal::{photon_friend_request::PhotonFriendRequest, verticle::VerticleOptions},
+    internal::{
+        photon_friend_request::PhotonFriendRequest,
+        verticle::VerticleOptions
+    },
     ChannelHandler,
     ContactHandler,
     options::OptionsBuilder,
     ConversationHandler,
-    FriendRequestHandler,
-    Contact,
+    FriendRequestHandler
 };
 
 use super::*;
@@ -267,7 +267,6 @@ async fn channel_put_get_and_remove() {
     let server = server();
     let user_id = *CryptoIdentity::new().id();
     let owner = *CryptoIdentity::new().id();
-    let session_id = *CryptoIdentity::new().id();
     let channel = channel(user_id, owner);
     install_channel(&server, &channel);
 

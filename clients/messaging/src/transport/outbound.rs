@@ -19,10 +19,8 @@
 // SOFTWARE.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     time::{Duration, SystemTime},
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex},
 };
 use serde_cbor::Value;
@@ -42,18 +40,16 @@ use crate::{
     ChannelHandler,
     channel::{Permission, Role},
     contact::{Contact, ContactType, ContactHandler},
-    content_disposition::ContentDisposition,
-    content_type,
     errors::{
         AuthenticationError,
         EncodingError,
     },
     message::MessageType,
-    MessageBuilderHandler,
     session_info::SessionInfo,
     FriendRequestHandler,
     InviteTicket,
     Message,
+    MessageHandler,
     MessageOriginated,
 };
 use crate::internal::{
@@ -78,7 +74,6 @@ use crate::rpc::{
     request::RPCRequest,
 };
 use super::{
-    mqtt::ClientHandle,
     RpcServer,
     RPC_TIMEOUT
 };
@@ -1161,203 +1156,114 @@ impl RpcServer {
         Ok(())
     }
 
-    pub(crate) fn message(&self, recipient: Option<Id>) -> Box<dyn MessageBuilderHandler> {
-        Box::new(SessionMessageBuilder {
+    pub(crate) async fn send_content_message(
+        &self,
+        recipient: Id,
+        headers: HashMap<String, serde_json::Value>,
+        body: Vec<u8>,
+        text: bool,
+    ) -> Result<Message> {
+        let message = self.build_content_message(recipient, headers, body, text)?;
+        self.deliver_content_message(message).await
+    }
+
+    fn build_content_message(
+        &self,
+        recipient: Id,
+        headers: HashMap<String, serde_json::Value>,
+        body: Vec<u8>,
+        text: bool,
+    ) -> Result<PhotonMessage> {
+        let timestamp = self.origin_timestamp();
+        let (format, body) = if text {
+            (
+                ContentFormat::Text,
+                Value::Text(String::from_utf8(body).map_err(|_| {
+                    EncodingError::new("Text message is not UTF-8")
+                })?),
+            )
+        } else {
+            (ContentFormat::Binary, Value::Bytes(body))
+        };
+        let content = PhotonContent::new(headers_to_cbor(&headers)?, format, body)?;
+        let message_id = PhotonMessage::message_id(self.device_id(), timestamp)?;
+        Ok(PhotonMessage::content(
+            message_id,
             recipient,
-            client: self.client_handle(),
-            user_identity: self.user_identity.clone(),
-            device_identity: self.device_identity.clone(),
-            friend_sessions: self.session_contexts.clone(),
-            blocked_contacts: self.blocked_contacts.clone(),
-            origin_timestamp: self.origin_timestamp() as i64,
-            conversation_contact: recipient.and_then(|id| {
-                self.repository
-                    .borrow_mut()
-                    .contact(&id)
-                    .ok()
-                    .flatten()
-                    .map(|contact| Box::new(contact) as Contact)
-            }),
-            conversations: self.repository.borrow().conversations_handle(),
-            peer_id: *self.peer_id(),
-            content_type: None,
-            content_disposition: None,
-            headers: Vec::new(),
-            body: None,
-            text: false,
-        })
+            timestamp,
+            content,
+        ))
     }
 
-}
+    async fn deliver_content_message(&self, mut message: PhotonMessage) -> Result<Message> {
+        let recipient = *message.recipient();
+        if self.blocked_contacts.lock().unwrap().contains(&recipient) {
+            return Err(StateError::new(
+                "Cannot send a message to a blocked contact").into());
+        }
 
-/// Collects a message on this side, then publishes it.
-///
-/// The session itself stays on the verticle thread, so the builder captures the
-/// pieces it needs (identities, the MQTT handle, the conversation cache) and
-/// does all encoding and encryption on the caller's thread.
-pub(crate) struct SessionMessageBuilder {
-    recipient: Option<Id>,
-    client: ClientHandle,
-    user_identity: CryptoIdentity,
-    device_identity: CryptoIdentity,
-    friend_sessions: Arc<std::sync::Mutex<HashMap<Id, SessionContext>>>,
-    blocked_contacts: Arc<std::sync::Mutex<HashSet<Id>>>,
-    origin_timestamp: i64,
-    conversation_contact: Option<Contact>,
-    conversations: Arc<Mutex<HashMap<Id, PhotonConversation>>>,
-    peer_id: Id,
-    content_type: Option<String>,
-    content_disposition: Option<ContentDisposition>,
-    headers: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
-    text: bool,
-}
+        message.set_conversation_id(recipient);
+        message.set_from(*self.user_id());
+        self.repository.borrow_mut().put_message(&mut message)?;
 
-impl MessageBuilderHandler for SessionMessageBuilder {
-    fn with_content_type(mut self: Box<Self>, content_type: &str) -> Box<dyn MessageBuilderHandler> {
-        self.content_type = Some(content_type.to_string());
-        self
-    }
+        let content_bytes = message.payload_bytes.clone();
+        let (encrypted, session_context) = {
+            let mut sessions = self.session_contexts.lock().unwrap();
+            let session = sessions.get_mut(&recipient).ok_or_else(|| {
+                StateError::new(format!("No friend session for {recipient}"))
+            })?;
+            (session.tx_crypto_context()?.encrypt_into(&content_bytes)?, session.clone())
+        };
 
-    fn with_content_disposition(mut self: Box<Self>, disposition: ContentDisposition) -> Box<dyn MessageBuilderHandler> {
-        self.content_disposition = Some(disposition);
-        self
-    }
+        let (_, payload) = super::transport::seal_for(
+            &self.user_identity,
+            &self.device_identity,
+            self.peer_id(),
+            &recipient,
+            MessageType::Content as i32,
+            message.created_ms(),
+            encrypted,
+            None,
+            "content",
+        )?;
+        let mqtt: mqtt::Client = self
+            .mqtt_client
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| StateError::new("Messaging client is not running"))?;
+        super::transport::publish_outbox(&mqtt, payload, "message").await?;
 
-    fn with_text_body(mut self: Box<Self>, text: &str) -> Box<dyn MessageBuilderHandler> {
-        self.body = Some(text.as_bytes().to_vec());
-        self.text = true;
-        self
-    }
+        message.set_sent(boson_api::as_ms!(SystemTime::now()) as i64);
+        if let Err(error) = self.repository.borrow_mut().update_message_sent_time(&message) {
+            warn!("Failed to cache sent message time: {error}");
+            self.contact_sync_needed.set(true);
+        }
 
-    fn with_binary_body(mut self: Box<Self>, data: Vec<u8>) -> Box<dyn MessageBuilderHandler> {
-        self.body = Some(data);
-        self.text = false;
-        self
-    }
-
-    fn with_header(mut self: Box<Self>, key: &str, value: &str) -> Box<dyn MessageBuilderHandler> {
-        self.headers.push((key.to_string(), value.to_string()));
-        self
-    }
-
-    fn send(self: Box<Self>) -> Pin<Box<dyn Future<Output = Result<Message>> + Send>> {
-        Box::pin(async move {
-            let this = *self;
-            let recipient = this
-                .recipient
-                .ok_or_else(|| ArgumentError::new("Message recipient is required"))?;
-            if this.blocked_contacts.lock().unwrap().contains(&recipient) {
-                return Err(StateError::new("Cannot send a message to a blocked contact").into());
-            }
-            let mqtt: mqtt::Client = this
-                .client
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| StateError::new("Messaging client is not running"))?;
-            let body = this
-                .body
-                .ok_or_else(|| ArgumentError::new("Message content is required"))?;
-            let headers = build_message_headers(
-                this.headers,
-                this.content_type,
-                this.content_disposition,
-                this.text,
-            );
-
-            let timestamp = this.origin_timestamp;
-            let content = PhotonContent {
-                headers: headers_to_cbor(&headers)?,
-                format: if this.text {
-                    ContentFormat::Text
-                } else {
-                    ContentFormat::Binary
-                },
-                body: if this.text {
-                    Value::Text(
-                        String::from_utf8(body)
-                            .map_err(|_| EncodingError::new("Text message is not UTF-8"))?,
-                    )
-                } else {
-                    Value::Bytes(body)
-                },
-            };
-            let content_bytes = content.serialize();
-            let (encrypted, session_context) = {
-                let mut sessions = this.friend_sessions.lock().unwrap();
-                let session = sessions
-                    .get_mut(&recipient)
-                    .ok_or_else(|| StateError::new(format!("No friend session for {recipient}")))?;
-                (session.tx_crypto_context()?.encrypt_into(&content_bytes)?, session.clone())
-            };
-            let (mut wire, payload) = super::transport::seal_for(
-                &this.user_identity,
-                &this.device_identity,
-                &this.peer_id,
-                &recipient,
-                MessageType::Content as i32,
-                timestamp,
-                encrypted,
-                None,
-                "content",
-            )?;
-            super::transport::publish_outbox(&mqtt, payload, "message").await?;
-
-            // The returned message mirrors what a recipient would see, so the
-            // caller can render it without a round trip.
-            wire.set_from(*this.user_identity.id());
-            wire.set_sent(boson_api::as_ms!(SystemTime::now()) as i64);
-            wire.payload_bytes = content_bytes;
-            wire.content = Some(content);
-            wire.set_converstation_id(recipient);
-            let contact = this
-                .conversation_contact
-                .unwrap_or_else(|| Box::new(PhotonContact::new(recipient, ContactType::Auto, timestamp)) as Contact);
-            let boxed_message: Message = Box::new(wire);
-            update_conversation(&this.conversations, contact, session_context, boxed_message.clone())?;
-            Ok(boxed_message)
-        })
+        let contact = self.repository
+            .borrow_mut()
+            .contact(&recipient)
+            .ok()
+            .flatten()
+            .map(|contact| Box::new(contact) as Contact)
+            .unwrap_or_else(|| {
+                Box::new(PhotonContact::new(
+                    recipient,
+                    ContactType::Auto,
+                    message.created_ms(),
+                )) as Contact
+            });
+        let boxed_message: Message = Box::new(message);
+        update_conversation(
+            &self.repository.borrow().conversations_handle(),
+            contact,
+            session_context,
+            boxed_message.clone(),
+        )?;
+        Ok(boxed_message)
     }
 }
 
-/// Folds the typed builder fields into the header map the wire format takes.
-///
-/// A non-text body defaults to `application/octet-stream`; an explicit content
-/// type always wins, and so does an explicit content disposition.
-fn build_message_headers(
-    headers: Vec<(String, String)>,
-    declared_type: Option<String>,
-    disposition: Option<ContentDisposition>,
-    text: bool,
-) -> HashMap<String, serde_json::Value> {
-    let mut merged: HashMap<String, serde_json::Value> = headers
-        .into_iter()
-        .map(|(key, value)| (key, serde_json::Value::String(value)))
-        .collect();
-
-    if let Some(declared_type) = declared_type {
-        merged.insert(
-            content_type::HEADER_NAME.into(),
-            serde_json::Value::String(declared_type),
-        );
-    } else if !text && !merged.contains_key(content_type::HEADER_NAME) {
-        merged.insert(
-            content_type::HEADER_NAME.into(),
-            serde_json::Value::String(content_type::ContentType::ApplicationOctetStream.as_str().into()),
-        );
-    }
-
-    if let Some(disposition) = disposition {
-        merged.insert(
-            ContentDisposition::HEADER_NAME.into(),
-            serde_json::Value::String(disposition.value()),
-        );
-    }
-    merged
-}
-
-/// Converts JSON header values into their CBOR representation.
 fn headers_to_cbor(headers: &HashMap<String, serde_json::Value>) -> Result<HashMap<String, Value>> {
     headers
         .iter()
@@ -1371,7 +1277,6 @@ fn headers_to_cbor(headers: &HashMap<String, serde_json::Value>) -> Result<HashM
         .collect()
 }
 
-/// Folds a message into its conversation, creating the conversation on demand.
 pub(super) fn update_conversation(
     conversations: &Arc<Mutex<HashMap<Id, PhotonConversation>>>,
     contact: Contact,

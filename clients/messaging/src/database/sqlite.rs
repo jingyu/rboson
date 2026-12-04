@@ -93,6 +93,7 @@ struct MessageRid {
     rid: i64,
 }
 
+#[allow(unused)]
 #[derive(QueryableByName)]
 struct ContactExists {
     #[diesel(sql_type = Integer)]

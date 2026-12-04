@@ -73,6 +73,7 @@ pub(crate) struct MessagingRepository {
     conversations: Arc<Mutex<HashMap<Id, PhotonConversation>>>,
 }
 
+#[allow(unused)]
 impl MessagingRepository {
     pub(crate) fn new(user_identity: Arc<CryptoIdentity>) -> Self {
         Self {
@@ -465,14 +466,6 @@ impl MessagingRepository {
         self.conversations.clone()
     }
 
-    pub(crate) fn contact_from_stored(&self, stored: &PhotonContact) -> Result<PhotonContact> {
-        Ok(stored.clone())
-    }
-
-    pub(crate) fn photon_contact_from_stored(&self, stored: &PhotonContact) -> Result<PhotonContact> {
-        Ok(stored.clone())
-    }
-
     pub(crate) fn channel_members(&mut self, channel_id: &Id) -> Result<Vec<ChannelMember>> {
         Ok(self.store
             .get_all_channel_members(channel_id)?
@@ -559,10 +552,10 @@ impl From<&PhotonFriendRequest> for RecordFriendRequest {
             id: fr.user_id().as_bytes().to_vec(),
             initiator: fr.initiator_id().as_bytes().to_vec(),
             hello: fr.hello().map(ToOwned::to_owned),
-            created_at: boson_api::as_ms!(fr.created()) as i64,
-            updated_at: boson_api::as_ms!(fr.updated()) as i64,
+            created_at: fr.created_ms(),
+            updated_at: fr.updated_ms(),
             accepted: if fr.is_accepted() { 1 } else { 0 },
-            accepted_at: fr.accepted().map(|value| boson_api::as_ms!(value) as i64).unwrap_or(0),
+            accepted_at: fr.accepted_ms().unwrap_or(0),
         }
     }
 }

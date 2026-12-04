@@ -61,7 +61,7 @@ pub(crate) enum Event {
     GetFriendRequests(Body<Option<Id>, Vec<PhotonFriendRequest>>),
     RemoveFriendRequests(Body<Vec<Id>, ()>),
 
-    ContentMessage(Body<MsgContentParams, Message>),
+    ContentMessage(Body<(Id, HashMap<String, serde_json::Value>, Vec<u8>, bool), Message>),
     RegisterFriendSession(Body<(Id, Vec<u8>, Option<String>), ()>),
     BlockUser(Body<Id, Contact>),
 
@@ -86,10 +86,3 @@ pub(crate) enum Event {
     ClearContacts(Body<(), ()>)
 }
 
-// Parameters for sending a content message
-pub(crate) struct MsgContentParams {
-    pub(crate) conversation_id: Id,
-    pub(crate) metadata: HashMap<String, serde_json::Value>,
-    pub(crate) content: Vec<u8>,
-    pub(crate) is_encrypted: bool,
-}

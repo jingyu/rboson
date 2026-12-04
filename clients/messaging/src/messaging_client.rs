@@ -102,21 +102,21 @@ pub trait MessagingClient {
     fn remove_conversations(&self, ids: &[Id]) -> impl Future<Output = Result<()>>;
 
     /// Retrieves a list of messages up to the inclusive `until` timestamp.
-    async fn get_messages_until(
+    fn get_messages_until(
         &self,
         conversation_id: Id,
         until: Option<SystemTime>,
         limit: i32,
         offset: usize,
-    ) -> Result<Vec<Message>>;
+    ) -> impl Future<Output = Result<Vec<Message>>>;
 
     /// Retrieves messages with a timestamp in `begin..end`.
-    async fn get_messages_in_range(
+    fn get_messages_in_range(
         &self,
         conversation_id: Id,
         begin: SystemTime,
         end: SystemTime,
-    ) -> Result<Vec<Message>>;
+    ) -> impl Future<Output = Result<Vec<Message>>>;
 
     /// Removes a specific message by its internal identifier.
     fn remove_message(

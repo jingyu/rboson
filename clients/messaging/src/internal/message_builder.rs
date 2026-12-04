@@ -116,6 +116,7 @@ impl MessageBuilderHandler for ClientMessageBuilder {
             let body = self
                 .body
                 .ok_or_else(|| ArgumentError::new("Message content is required"))?;
+
             let sender = self
                 .verticle_tx
                 .ok_or_else(|| StateError::new("Messaging client is not running"))?;
@@ -132,12 +133,7 @@ impl MessageBuilderHandler for ClientMessageBuilder {
             sender
                 .send(verticle::Event::ContentMessage(
                     verticle::Body(
-                        verticle::MsgContentParams {
-                            conversation_id: recipient,
-                            metadata: headers,
-                            content: body,
-                            is_encrypted: text,
-                        },
+                        (recipient, headers, body, text),
                         promise,
                     ),
                 ))

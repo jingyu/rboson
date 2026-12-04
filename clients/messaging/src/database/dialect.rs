@@ -90,6 +90,7 @@ pub(super) const CONTACT_SELECT: &str = "
     LEFT JOIN channels ch ON c.id = ch.id
 ";
 
+#[allow(unused)]
 pub(super) const CONVERSATION_SELECT: &str = "
     SELECT c.*, ch.owner, ch.permission, ch.notice, ch.announce,
         m.rid as last_message_rid, m.id as last_message_id,
@@ -156,6 +157,7 @@ pub(super) const DELETE_ALL_CONTACTS: &str = "
     DELETE FROM contacts
 ";
 
+#[allow(unused)]
 pub(super) const EXISTS_CONTACT: &str = "
     SELECT EXISTS(SELECT 1 FROM contacts WHERE id = ?) AS exists
 ";

@@ -112,11 +112,6 @@ impl ContactSync {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn up_to_date(revision: i32) -> Result<Self> {
-        Self::new(revision, SyncType::UpToDate, Vec::new(), Vec::new())
-    }
-
     pub(crate) fn kind(&self) -> SyncType {
         self.kind
     }

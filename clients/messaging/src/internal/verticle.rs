@@ -49,7 +49,7 @@ use crate::{
 };
 
 pub(crate) use client::VerticleClient;
-pub(crate) use event::{Event, Body, MsgContentParams};
+pub(crate) use event::{Event, Body};
 use runtime::Verticle;
 pub(crate) use promise::Promise;
 

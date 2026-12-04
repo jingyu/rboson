@@ -56,21 +56,9 @@ pub(super) const MAX_INCOMING_PACKET_SIZE: usize = 16 * 1024 * 1024;
 // ---------------------------------------------------------------------------
 
 impl RpcServer {
-    pub(crate) fn client_handle(&self) -> ClientHandle {
-        self.mqtt_client.clone()
-    }
-
     pub(crate) fn is_open(&self) -> bool {
         self.mqtt_client.lock().unwrap().is_some()
     }
-
-    /*/// Fails unless the client is installed, without cloning it.
-    pub(crate) fn ensure_open(&self) -> Result<()> {
-        if self.is_open() {
-            return Ok(());
-        }
-        Err(StateError::new("Messaging client is not running").into())
-    }*/
 
     fn client(&self) -> Result<AsyncClient> {
         self.mqtt_client

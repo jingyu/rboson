@@ -100,10 +100,6 @@ impl PhotonFriendRequest {
         time.min(now)
     }
 
-    pub(crate) fn accept_now(&mut self) {
-        self.accept(boson_api::as_ms!(SystemTime::now()) as i64);
-    }
-
     pub(crate) fn accept(&mut self, timestamp: i64) {
         self.accepted = true;
         self.accepted_at = Some(timestamp);

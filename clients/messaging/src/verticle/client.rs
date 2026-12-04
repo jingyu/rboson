@@ -17,6 +17,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+
 use std::{thread::JoinHandle, time::SystemTime};
 use tokio::sync::mpsc;
 use log::warn;
@@ -26,7 +27,6 @@ use boson_api::{
     errors::{Result, StateError},
     signature
 };
-
 use crate::{
     channel::{Permission, Role, Channel},
     contact::Contact,
@@ -44,9 +44,7 @@ use crate::internal::{
 };
 use super::{
     promise::Promise,
-    event::{
-        Event, Body,
-    }
+    event::{Event, Body},
 };
 
 const CHANNEL_CLOSED: &str = "verticle event channel closed";

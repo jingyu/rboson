@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use serde_cbor::Value;
 
+use crate::MessageContentHandler;
 use super::{ContentFormat, PhotonContent};
 
 fn headers() -> HashMap<String, Value> {
@@ -66,4 +67,23 @@ fn object_accessors_require_object_content() {
     assert!(text.as_object::<String>().is_err());
     assert!(text.as_list::<i32>().is_err());
     assert!(text.as_map::<String, i32>().is_err());
+}
+
+#[test]
+fn trait_accessors_delegate_for_object_and_binary_content() {
+    let object = PhotonContent::object(&vec![1, 2, 3]).unwrap();
+    let boxed: Box<dyn MessageContentHandler> = Box::new(object.clone());
+    assert_eq!(boxed.as_text().unwrap(), "[1,2,3]");
+    assert_eq!(boxed.as_binary().unwrap(), object.as_binary().unwrap());
+
+    let binary = PhotonContent::binary(vec![0xff]);
+    assert_eq!(binary.as_text().unwrap(), "\u{fffd}");
+}
+
+#[test]
+fn non_json_headers_are_preserved_in_the_trait_view() {
+    let headers = HashMap::from([("X-Bytes".to_string(), Value::Bytes(vec![1, 2]))]);
+    let content = PhotonContent::binary_with_headers(headers, vec![3]);
+    let converted = <PhotonContent as MessageContentHandler>::headers(&content);
+    assert!(converted.contains_key("X-Bytes"));
 }

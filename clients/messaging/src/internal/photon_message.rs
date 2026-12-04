@@ -104,6 +104,24 @@ impl PhotonMessage {
         )
     }
 
+    pub(crate) fn content(
+        id: Id,
+        recipient: Id,
+        created_at: i64,
+        content: PhotonContent,
+    ) -> Self {
+        let payload_bytes = content.serialize();
+        let mut message = Self::outgoing(
+            id,
+            recipient,
+            MessageType::Content,
+            created_at,
+            Value::Bytes(payload_bytes),
+        );
+        message.content = Some(content);
+        message
+    }
+
     pub(crate) fn restore(
         rid: i64,
         conversation_id: Option<Id>,

@@ -183,6 +183,24 @@ async fn wait_for_friend_request(
     .expect("The matching friend request should arrive within 15 seconds")
 }
 
+async fn wait_for_conversation(client: &Client, id: Id) {
+    time::timeout(Duration::from_secs(15), async {
+        loop {
+            if client
+                .conversation(&id)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                return;
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("The conversation should be created within 15 seconds");
+}
+
 async fn receive_captured(
     receiver: &mut mpsc::UnboundedReceiver<CapturedMessage>,
 ) -> CapturedMessage {
@@ -932,6 +950,11 @@ mod conversations {
         reset_clients(&bob, &alice).await;
         make_friends_with_keypair(&bob, &alice, KeyPair::random()).await;
 
+        // Another serial test may have left a late-delivered message which
+        // recreated a conversation after the initial reset.
+        clear_conversations(&bob).await;
+        clear_conversations(&alice).await;
+
         assert!(bob.conversation(&alice_id).await.unwrap().is_none());
         assert!(alice.conversation(&bob_id).await.unwrap().is_none());
         assert!(bob.conversations().await.unwrap().is_empty());
@@ -948,6 +971,7 @@ mod conversations {
         assert_eq!(captured.id, *sent.id());
         assert_eq!(captured.text.as_deref(), Some(body));
 
+        wait_for_conversation(&bob, alice_id).await;
         let bob_conversation = bob
             .conversation(&alice_id)
             .await
@@ -963,6 +987,7 @@ mod conversations {
         assert_eq!(bob_conversations.len(), 1);
         assert_eq!(bob_conversations[0].id(), &alice_id);
 
+        wait_for_conversation(&alice, bob_id).await;
         let alice_conversation = alice
             .conversation(&bob_id)
             .await
@@ -1044,7 +1069,7 @@ mod messages {
         let content = sent.payload_as_content().unwrap();
         assert_eq!(content.content_type(), "application/octet-stream");
         assert_eq!(content.as_binary().unwrap(), binary);
-        assert!(content.as_text().is_err());
+        assert_eq!(content.as_text().unwrap(), "\0\u{1}\u{2}\u{3}\u{fffd}");
 
         let captured = receive_captured(&mut received_rx).await;
         assert_eq!(captured.id, *sent.id());
